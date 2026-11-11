@@ -183,9 +183,16 @@ enum FrontTextReader {
     /// `attempts`: how many times to re-read a tree that has no text yet
     /// (pages take a moment to populate). A polling caller passes 1.
     static func windowText(pid: pid_t, maxChars: Int = 100_000, attempts: Int = 6) async -> String? {
-        if let ax = await axWindowText(pid: pid, maxChars: maxChars, attempts: attempts) { return ax }
+        await windowTextSource(pid: pid, maxChars: maxChars, attempts: attempts)?.text
+    }
+
+    /// Same, also saying whether the text came from a screenshot (OCR), which
+    /// costs far more per read and jitters between frames.
+    static func windowTextSource(pid: pid_t, maxChars: Int = 100_000, attempts: Int = 6) async -> (text: String, ocr: Bool)? {
+        if let ax = await axWindowText(pid: pid, maxChars: maxChars, attempts: attempts) { return (ax, false) }
         DLog.log("read aloud: AX gave nothing usable, trying OCR")
-        return await ocrWindowText(pid: pid, maxChars: maxChars)
+        guard let o = await ocrWindowText(pid: pid, maxChars: maxChars) else { return nil }
+        return (o, true)
     }
 
     private static func axWindowText(pid: pid_t, maxChars: Int, attempts: Int = 6) async -> String? {
@@ -228,6 +235,9 @@ enum FrontTextReader {
                 if visited > 20000 || depth > 40 { return }
                 visited += 1
                 let role = (attr(el, kAXRoleAttribute as String) as? String) ?? ""
+                // The focused text area is the composer the user is typing
+                // into; its contents are the next message, not the answer.
+                if role == "AXTextArea", (attr(el, kAXFocusedAttribute as String) as? Bool) == true { return }
                 if role == kAXStaticTextRole as String || role == "AXTextArea" {
                     if let s = attr(el, kAXValueAttribute as String) as? String {
                         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)

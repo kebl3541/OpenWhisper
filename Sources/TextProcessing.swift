@@ -272,6 +272,31 @@ enum TextProcessing {
         return nil
     }
 
+    /// What is left to read when the page text no longer starts with what was
+    /// already spoken (markdown closed, a word corrected): re-find the end of
+    /// the spoken part instead of counting characters, which skipped or
+    /// repeated exactly the size of the edit, often mid-word.
+    static func reflowRemainder(spoken: String, answer a: String) -> String {
+        let s = spoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Shorter anchors survive an edit that landed inside the last words.
+        for len in [40, 25, 15, 10] where s.count >= len {
+            let tail = String(s.suffix(len))
+            if let r = a.range(of: tail, options: .backwards) {
+                return String(a[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // No anchor: take the size difference, then move up to the first
+        // sentence boundary so speech never starts mid-word.
+        var rest = String(a.suffix(max(0, a.count - spoken.count)))
+        let head = String(rest.prefix(60))
+        var first: String.Index?
+        for sep in [". ", "! ", "? ", "\n"] {
+            if let r = head.range(of: sep), first == nil || r.upperBound < first! { first = r.upperBound }
+        }
+        if let first { rest = String(rest[first...]) }
+        return rest.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     /// Last sentence/line boundary, so streamed speech never cuts mid-sentence.
     static func sentenceBoundary(in s: String) -> String.Index? {
         var best: String.Index?
@@ -399,7 +424,7 @@ enum TextProcessing {
     /// Whole lines that are status chrome in the Claude desktop Code tab
     /// ("Ran 4 commands", "Recalled a memory, ran 14 commands", "14 minutes ago").
     static let statusLineRegex = try! NSRegularExpression(
-        pattern: "^[,\\s]*((recalled|read|edited|ran|searched) [^\\n]{0,60}?(memor(y|ies)|files?|commands?|results?)|\\d+ (seconds?|minutes?|hours?|days?) ago|just now)[,.\\s]*$",
+        pattern: "^[,\\s]*(((recalled|read|edited|wrote|created|ran|searched) (a|an|\\d+) (\\w+ ){0,2}(memor(y|ies)|files?|commands?|results?|lines?)[,\\s]*)+|\\d+ (seconds?|minutes?|hours?|days?) ago|just now)[,.\\s]*$",
         options: [.caseInsensitive])
 
     static func trimPageJunk(_ s: String) -> String {
@@ -512,8 +537,11 @@ func runSelfTests() -> Int {
     expect(T.answerAfter(prompt: "I don't know what I propose today.", in: "You said: I don\u{2019}t know what I propose today.\nThat is fine.") == "\nThat is fine.", "answerAfter: curly apostrophe in the page matches a straight one")
     expect(T.trimPageJunk("Claude responded: Hello there.\nHello there. More.\nChat mode\nFable\nHigh") == "Hello there. More.", "trimPageJunk: Claude desktop chrome and notification line dropped")
     expect(T.trimPageJunk("I like chat mode a lot.\nReally.") == "I like chat mode a lot.\nReally.", "trimPageJunk: 'chat mode' inside prose kept")
-    expect(T.trimPageJunk("14 minutes ago\nFirst line.\nRecalled a memory\n, ran 14 commands\nRecalled a memory, ran 14 commands\nSecond line.\nRan 4 commands\nI ran 4 commands myself.") == "First line.\nSecond line.\nI ran 4 commands myself.", "trimPageJunk: Code tab status lines dropped, prose kept")
+    expect(T.trimPageJunk("14 minutes ago\nFirst line.\nRecalled a memory\n, ran 14 commands\nRecalled a memory, ran 14 commands\nSecond line.\nRan 4 commands\nRead 2 files, edited 1 file\nI ran 4 commands myself.") == "First line.\nSecond line.\nI ran 4 commands myself.", "trimPageJunk: Code tab status lines dropped, prose kept")
+    expect(T.trimPageJunk("Read the files.\nRan out of ideas, then it broke.\nEdited for clarity.") == "Read the files.\nRan out of ideas, then it broke.\nEdited for clarity.", "trimPageJunk: imperative prose lines are not status chrome")
     expect(T.answerAfter(prompt: "short one", in: "short one answer") == nil, "answerAfter: too-short prompt is not an anchor")
+    expect(T.reflowRemainder(spoken: "Here is **the** answer we found. ", answer: "Here is the answer we found. Second sentence follows here.") == "Second sentence follows here.", "reflow: remainder found by re-anchoring, not by count")
+    expect(T.reflowRemainder(spoken: "Short. ", answer: "Short, yes. More text here.") == "More text here.", "reflow: falls back to the count difference when the tail is too short to anchor")
     expect(T.answerAfter(prompt: prompt, in: prompt + " Answer A. " + prompt + " Answer B.") == " Answer B.", "answerAfter: anchors on the LAST occurrence")
     expect(T.parseCommand("leggi") == .read, "cmd: read italian")
     expect(T.parseCommand("stop") == .stopRead, "cmd: bare stop is stopRead")

@@ -265,7 +265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func muteTapped() { controller.toggleMute() }
     @objc func pauseTapped() { controller.pause() }
     @objc func resumeTapped() { controller.resume() }
-    @objc func toggleTalkMode() { Defaults.talkMode.toggle(); refreshUI() }
+    @objc func toggleTalkMode() { controller.setTalkMode(!Defaults.talkMode); refreshUI() }
     @objc func toggleAutoReturn() { Defaults.d.set(!Defaults.autoReturn, forKey: "autoReturn"); refreshUI() }
     @objc func toggleAnyApp() { Defaults.d.set(!Defaults.anyApp, forKey: "anyApp"); refreshUI() }
     @objc func togglePasteMode() { Defaults.d.set(!Defaults.insertViaPaste, forKey: "insertViaPaste"); refreshUI() }

@@ -263,14 +263,13 @@ final class ListeningController {
             return true
         case .talkOff:
             DLog.log("voice command: talk mode off")
-            Defaults.talkMode = false
-            SpeechOut.shared.stop()
+            setTalkMode(false)
             NSSound(named: "Bottle")?.play()
             onStateChange?()
             return true
         case .talkOn:
             DLog.log("voice command: talk mode on")
-            Defaults.talkMode = true
+            setTalkMode(true)
             NSSound(named: "Glass")?.play()
             onStateChange?()
             return true
@@ -344,7 +343,23 @@ final class ListeningController {
     }
 
     private var pendingReadAfterSend = false
+    private var pastedThisCommit = false
     private var answerWatcher: Task<Void, Never>?
+
+    /// Turning talk mode off must silence the reading already under way: the
+    /// watcher lives for minutes, and with the setting alone flipped it kept
+    /// speaking whatever next appeared in the window.
+    func setTalkMode(_ on: Bool) {
+        Defaults.talkMode = on
+        if !on { stopReading() }
+        onStateChange?()
+    }
+
+    func stopReading() {
+        answerWatcher?.cancel()
+        answerWatcher = nil
+        SpeechOut.shared.stop()
+    }
 
     nonisolated private static func trimPageJunk(_ s: String) -> String {
         TextProcessing.trimPageJunk(s)
@@ -377,6 +392,15 @@ final class ListeningController {
             var quietSince = Date()
             var emptyReads = 0
             var tailSpoken = false
+            // Speak through the main actor, and only if nothing has stopped
+            // speech since this watcher began (a "stop" or talk-mode-off
+            // that lands while a chunk is in flight must win).
+            func say(_ text: String) async {
+                await MainActor.run {
+                    guard SpeechOut.shared.generation == gen, !Task.isCancelled else { return }
+                    SpeechOut.shared.enqueue(text)
+                }
+            }
             while Date() < deadline {
                 if Task.isCancelled {
                     DLog.log("answer watcher: superseded by a newer send")
@@ -386,7 +410,15 @@ final class ListeningController {
                     DLog.log("answer watcher: cancelled by stop")
                     return
                 }
-                let full = await FrontTextReader.windowText(pid: pid, attempts: 1) ?? ""
+                let read = await FrontTextReader.windowTextSource(pid: pid, attempts: 1)
+                let full = read?.text ?? ""
+                let viaOCR = read?.ocr ?? false
+                // A newer send may have arrived during the (slow) read; its
+                // prompt is now on the page and must not be spoken by us.
+                if Task.isCancelled {
+                    DLog.log("answer watcher: superseded by a newer send")
+                    return
+                }
                 // An app with no readable text stays unreadable: give up
                 // fast instead of grinding for minutes.
                 if full.isEmpty {
@@ -402,11 +434,21 @@ final class ListeningController {
                 // skipped (anchoring on its first line read the rest of the
                 // dictation back to the user).
                 let answer = TextProcessing.answerAfter(prompt: prompt, in: full).map(Self.trimPageJunk)
-                if full != lastFull { quietSince = Date() }
-                let settled = !full.isEmpty && Date().timeIntervalSince(quietSince) >= 6
-                lastFull = full
+                // Compare with whitespace collapsed: OCR jitters between frames.
+                let norm = full.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
+                if norm != lastFull { quietSince = Date() }
+                let quietFor = Date().timeIntervalSince(quietSince)
+                let settled = !full.isEmpty && quietFor >= 6
+                lastFull = norm
+                // Once something has been read and the page has sat still for
+                // two minutes, the reply is over; stop polling (each poll may
+                // be a screenshot plus OCR in apps without accessibility text).
+                if quietFor >= 120, !spoken.isEmpty || tailSpoken { break }
 
                 if let a = answer {
+                    // The tail fallback already covered the page; from here
+                    // read only what is new.
+                    if tailSpoken, spoken.isEmpty { spoken = a }
                     if a.hasPrefix(spoken) {
                         let new = String(a.dropFirst(spoken.count))
                         if settled {
@@ -414,41 +456,44 @@ final class ListeningController {
                             let rest = new.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !rest.isEmpty {
                                 DLog.log("answer watcher: final chunk (\(rest.count) chars)")
-                                await MainActor.run { SpeechOut.shared.enqueue(rest) }
+                                await say(rest)
                                 spoken = a
                             }
                         } else if let cut = Self.sentenceBoundary(in: new) {
                             let chunk = String(new[..<cut])
                             if chunk.trimmingCharacters(in: .whitespacesAndNewlines).count > 1 {
                                 DLog.log("answer watcher: chunk (\(chunk.count) chars)")
-                                await MainActor.run { SpeechOut.shared.enqueue(chunk) }
+                                await say(chunk)
                                 spoken += chunk
                             }
                         }
                     } else if settled, !spoken.isEmpty {
                         // Page reflowed mid-stream; speak what we haven't covered.
-                        let rest = String(a.suffix(max(0, a.count - spoken.count)))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rest = TextProcessing.reflowRemainder(spoken: spoken, answer: a)
                         DLog.log("answer watcher: reflow detected, speaking remainder (\(rest.count) chars)")
                         if rest.count > 10 {
-                            await MainActor.run { SpeechOut.shared.enqueue(rest) }
+                            await say(rest)
                         }
                         spoken = a
                     }
                 } else if settled, !tailSpoken, spoken.isEmpty {
                     // Prompt nowhere in the page: read the visible tail once.
                     tailSpoken = true
-                    let tail = String(Self.trimPageJunk(lastFull).suffix(4000))
+                    let tail = String(Self.trimPageJunk(full).suffix(4000))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     if tail.count > 10 {
                         DLog.log("answer watcher: unanchored tail (\(tail.count) chars)")
-                        await MainActor.run { SpeechOut.shared.enqueue(tail) }
+                        await say(tail)
                     }
                 }
-                // Poll briskly while the page is changing, gently once it is quiet.
-                try? await Task.sleep(nanoseconds: settled ? 2_000_000_000 : 900_000_000)
+                // Poll briskly while the page is changing, gently once it is
+                // quiet, and sparingly when every read is a screenshot + OCR.
+                try? await Task.sleep(nanoseconds: viaOCR ? 5_000_000_000 : (settled ? 2_000_000_000 : 900_000_000))
             }
             DLog.log("answer watcher: done (\(spoken.count) chars spoken)")
+            await MainActor.run { [weak self] in
+                if !Task.isCancelled { self?.answerWatcher = nil }
+            }
         }
     }
 
@@ -661,6 +706,13 @@ final class ListeningController {
         }
         if !secondary, let remainder = wakeRemainder(of: cleaned) {
             handleWake(remainder: remainder)
+            return
+        }
+        // A watcher waiting silently for the next piece of an answer can be
+        // called off by voice too (bare "stop" stays ordinary dictation).
+        if parsed == .stopRead, answerWatcher != nil, command != "stop" {
+            DLog.log("voice command: stop reading (watcher waiting)")
+            stopReading()
             return
         }
         if let parsed, handleLiveCommand(parsed) { return }
@@ -877,7 +929,7 @@ final class ListeningController {
                 doNewline(n)
                 chosen = ""
             case .talkOn, .talkOff:
-                Defaults.talkMode = TextProcessing.parseCommand(normalizeCommand(chosen)) == .talkOn
+                setTalkMode(TextProcessing.parseCommand(normalizeCommand(chosen)) == .talkOn)
                 DLog.log("commit: assembled utterance is a talk-mode command")
                 chosen = ""
             case .micHeadphone:
@@ -912,7 +964,7 @@ final class ListeningController {
             Journal.append(chosen)
             HistoryStore.append(chosen)
             if canType {
-                if Defaults.insertViaPaste { Typist.pasteViaClipboard(chosen) } else { Typist.type(chosen) }
+                if Defaults.insertViaPaste { Typist.pasteViaClipboard(chosen); pastedThisCommit = true } else { Typist.type(chosen) }
                 typedThisUtterance = chosen
                 typedChunks = [chosen]
                 typedTargetBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
@@ -932,12 +984,24 @@ final class ListeningController {
         // execute, submit, or send in arbitrary apps. "send it" (force)
         // works anywhere; anyApp mode only widens where TEXT goes.
         if canType, force || (Defaults.effectiveAutoReturn && isAllowedFrontmost() && !chosen.isEmpty) {
-            DLog.log("commit: pressing Return")
-            Typist.pressReturn()
-            if (pendingReadAfterSend || Defaults.talkMode), !typedThisUtterance.isEmpty {
-                startAnswerWatcher(prompt: typedThisUtterance)
+            let watch = (pendingReadAfterSend || Defaults.talkMode) && !typedThisUtterance.isEmpty
+            let prompt = typedThisUtterance
+            let send = { [weak self] in
+                guard let self else { return }
+                DLog.log("commit: pressing Return")
+                Typist.pressReturn()
+                if watch { self.startAnswerWatcher(prompt: prompt) }
+            }
+            if pastedThisCommit {
+                // Paste mode posts Cmd+V on a short delay; a Return sent now
+                // lands first, in an empty field, and the text then sits there
+                // unsent (seen live in the Claude desktop app). Follow the paste.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { Task { @MainActor in send() } }
+            } else {
+                send()
             }
         }
+        pastedThisCommit = false
         pendingReadAfterSend = false
         captions.hide()
         lastCommitAt = Date()
