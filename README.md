@@ -151,13 +151,13 @@ Add "Claude" in front if you like: "Claude, pause listening."
 |-----|--------------|
 | "Hey Claude, ⟨your question⟩" | Opens the Claude app, types your question, sends it. Works from anywhere, even while muted. "Hi Claude" and "Okay Claude" work too. |
 | "…read it to me" (at the end of a question) | Sends the question, then reads the answer aloud as it arrives. |
-| "talk mode on" / "talk mode off" | Read *every* answer aloud automatically. |
+| "talk mode on" / "talk mode off" (or "read mode on" / "read mode off") | Read *every* answer aloud automatically, skipping your own message. |
 
 **Reading aloud**
 
 | Say | What happens |
 |-----|--------------|
-| "read it to me" / "read this" | Reads the front window's text aloud, in any app. |
+| "read it to me" / "read this" / "read more" | Reads the front window's text aloud, in any app: the answer to your last message when it is on screen, otherwise the visible text. |
 | "stop" / "stop reading" | Stops the voice instantly. |
 
 **Fixing repeated mistakes**

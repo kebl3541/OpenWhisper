@@ -366,12 +366,18 @@ final class ListeningController {
         DLog.log("answer watcher: started (pid \(pid))")
         answerWatcher = Task.detached {
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            let key = String(prompt.prefix(60)).trimmingCharacters(in: .whitespaces)
+            // Agents in the Claude desktop Code tab can work for minutes
+            // before the written reply appears, and reply in several pieces
+            // between tool runs; so the watcher keeps going until the
+            // deadline, a newer send, or "stop", rather than quitting the
+            // first time the page sits still.
+            let deadline = Date().addingTimeInterval(6 * 60)
             var spoken = ""
             var lastFull = ""
-            var stable = 0
+            var quietSince = Date()
             var emptyReads = 0
-            for _ in 0..<90 {
+            var tailSpoken = false
+            while Date() < deadline {
                 if Task.isCancelled {
                     DLog.log("answer watcher: superseded by a newer send")
                     return
@@ -380,7 +386,7 @@ final class ListeningController {
                     DLog.log("answer watcher: cancelled by stop")
                     return
                 }
-                let full = await FrontTextReader.windowText(pid: pid) ?? ""
+                let full = await FrontTextReader.windowText(pid: pid, attempts: 1) ?? ""
                 // An app with no readable text stays unreadable: give up
                 // fast instead of grinding for minutes.
                 if full.isEmpty {
@@ -392,43 +398,34 @@ final class ListeningController {
                 } else {
                     emptyReads = 0
                 }
-                var answer: String?
-                if key.count > 10,
-                   let r = full.range(of: key, options: [.backwards, .caseInsensitive]) {
-                    answer = Self.trimPageJunk(String(full[r.upperBound...]))
-                }
-                let done = !full.isEmpty && full == lastFull
-                stable = done ? stable + 1 : 0
+                // Everything after the user's own prompt, the whole prompt
+                // skipped (anchoring on its first line read the rest of the
+                // dictation back to the user).
+                let answer = TextProcessing.answerAfter(prompt: prompt, in: full).map(Self.trimPageJunk)
+                if full != lastFull { quietSince = Date() }
+                let settled = !full.isEmpty && Date().timeIntervalSince(quietSince) >= 6
                 lastFull = full
 
-                if let a = answer, a.hasPrefix(spoken) {
-                    let new = String(a.dropFirst(spoken.count))
-                    if stable >= 2 {
-                        // Stream finished: speak whatever remains.
-                        let rest = new.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !rest.isEmpty {
-                            DLog.log("answer watcher: final chunk (\(rest.count) chars)")
-                            await MainActor.run { SpeechOut.shared.enqueue(rest) }
+                if let a = answer {
+                    if a.hasPrefix(spoken) {
+                        let new = String(a.dropFirst(spoken.count))
+                        if settled {
+                            // Stream paused or finished: speak whatever remains.
+                            let rest = new.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !rest.isEmpty {
+                                DLog.log("answer watcher: final chunk (\(rest.count) chars)")
+                                await MainActor.run { SpeechOut.shared.enqueue(rest) }
+                                spoken = a
+                            }
+                        } else if let cut = Self.sentenceBoundary(in: new) {
+                            let chunk = String(new[..<cut])
+                            if chunk.trimmingCharacters(in: .whitespacesAndNewlines).count > 1 {
+                                DLog.log("answer watcher: chunk (\(chunk.count) chars)")
+                                await MainActor.run { SpeechOut.shared.enqueue(chunk) }
+                                spoken += chunk
+                            }
                         }
-                    } else if let cut = Self.sentenceBoundary(in: new) {
-                        let chunk = String(new[..<cut])
-                        if chunk.trimmingCharacters(in: .whitespacesAndNewlines).count > 1 {
-                            DLog.log("answer watcher: chunk (\(chunk.count) chars)")
-                            await MainActor.run { SpeechOut.shared.enqueue(chunk) }
-                            spoken += chunk
-                        }
-                    }
-                }
-                if stable >= 2 {
-                    if spoken.isEmpty, answer == nil, !lastFull.isEmpty {
-                        // Never anchored: read the visible tail once.
-                        let tail = String(Self.trimPageJunk(lastFull).suffix(20000))
-                            .trimmingCharacters(in: .whitespacesAndNewlines)
-                        if tail.count > 10 {
-                            DLog.log("answer watcher: unanchored tail (\(tail.count) chars)")
-                            await MainActor.run { SpeechOut.shared.enqueue(tail) }
-                        }
-                    } else if let a = answer, !spoken.isEmpty, !a.hasPrefix(spoken) {
+                    } else if settled, !spoken.isEmpty {
                         // Page reflowed mid-stream; speak what we haven't covered.
                         let rest = String(a.suffix(max(0, a.count - spoken.count)))
                             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -436,12 +433,22 @@ final class ListeningController {
                         if rest.count > 10 {
                             await MainActor.run { SpeechOut.shared.enqueue(rest) }
                         }
+                        spoken = a
                     }
-                    DLog.log("answer watcher: done")
-                    return
+                } else if settled, !tailSpoken, spoken.isEmpty {
+                    // Prompt nowhere in the page: read the visible tail once.
+                    tailSpoken = true
+                    let tail = String(Self.trimPageJunk(lastFull).suffix(4000))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tail.count > 10 {
+                        DLog.log("answer watcher: unanchored tail (\(tail.count) chars)")
+                        await MainActor.run { SpeechOut.shared.enqueue(tail) }
+                    }
                 }
-                try? await Task.sleep(nanoseconds: 900_000_000)
+                // Poll briskly while the page is changing, gently once it is quiet.
+                try? await Task.sleep(nanoseconds: settled ? 2_000_000_000 : 900_000_000)
             }
+            DLog.log("answer watcher: done (\(spoken.count) chars spoken)")
         }
     }
 
@@ -677,7 +684,7 @@ final class ListeningController {
     private func doReadAloud() {
         DLog.log("voice command: read front window aloud")
         let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let anchor = String(lastUtterance.prefix(60)).trimmingCharacters(in: .whitespaces)
+        let prompt = lastUtterance
         Task.detached {
             guard var text = await FrontTextReader.windowText(pid: pid) else {
                 DLog.log("read aloud: no text found in front window")
@@ -685,11 +692,9 @@ final class ListeningController {
                 return
             }
             // Anchor on the user's last dictated prompt so we read the
-            // answer that follows it, not the whole page.
-            if anchor.count > 10,
-               let r = text.range(of: anchor, options: [.backwards, .caseInsensitive]) {
-                text = String(text[r.upperBound...])
-                text = Self.trimPageJunk(text)
+            // answer that follows it, not the whole page and not the prompt.
+            if let after = TextProcessing.answerAfter(prompt: prompt, in: text) {
+                text = Self.trimPageJunk(after)
                 DLog.log("read aloud: anchored on last utterance")
             } else {
                 text = String(Self.trimPageJunk(text).suffix(4000))

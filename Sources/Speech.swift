@@ -180,18 +180,21 @@ enum FrontTextReader {
     /// screenshot + OCR, which works on anything visible.
     /// Pass the pid captured when the command was given so the reader stays
     /// locked on that app even if the user switches windows meanwhile.
-    static func windowText(pid: pid_t, maxChars: Int = 100_000) async -> String? {
-        if let ax = await axWindowText(pid: pid, maxChars: maxChars) { return ax }
+    /// `attempts`: how many times to re-read a tree that has no text yet
+    /// (pages take a moment to populate). A polling caller passes 1.
+    static func windowText(pid: pid_t, maxChars: Int = 100_000, attempts: Int = 6) async -> String? {
+        if let ax = await axWindowText(pid: pid, maxChars: maxChars, attempts: attempts) { return ax }
         DLog.log("read aloud: AX gave nothing usable, trying OCR")
         return await ocrWindowText(pid: pid, maxChars: maxChars)
     }
 
-    private static func axWindowText(pid: pid_t, maxChars: Int) async -> String? {
+    private static func axWindowText(pid: pid_t, maxChars: Int, attempts: Int = 6) async -> String? {
         let axApp = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
 
-        for attempt in 0..<6 {
+        let attempts = max(1, attempts)
+        for attempt in 0..<attempts {
             // Task.sleep, never usleep: this runs on the shared cooperative
             // thread pool, and blocking those threads starves the speech
             // engine's own result streams (observed as "dictation went deaf
@@ -201,19 +204,22 @@ enum FrontTextReader {
                   CFGetTypeID(winRef) == AXUIElementGetTypeID() else { continue }
             let win = winRef as! AXUIElement
 
-            // Prefer the web content area so we skip browser toolbars/sidebars.
-            var webArea: AXUIElement?
+            // Prefer the web content areas so we skip browser toolbars.
+            // ALL of them: Electron apps (Claude desktop) expose an empty
+            // shell frame as the first AXWebArea and the real page as the
+            // second, and stopping at the first one read nothing at all.
+            var webAreas: [AXUIElement] = []
             var scanned = 0
-            func findWebArea(_ el: AXUIElement, depth: Int) {
-                if webArea != nil || scanned > 3000 || depth > 25 { return }
+            func findWebAreas(_ el: AXUIElement, depth: Int) {
+                if scanned > 3000 || depth > 25 { return }
                 scanned += 1
                 if (attr(el, kAXRoleAttribute as String) as? String) == "AXWebArea" {
-                    webArea = el
+                    webAreas.append(el)
                     return
                 }
-                for c in children(of: el) { findWebArea(c, depth: depth + 1) }
+                for c in children(of: el) { findWebAreas(c, depth: depth + 1) }
             }
-            findWebArea(win, depth: 0)
+            findWebAreas(win, depth: 0)
 
             var texts: [String] = []
             var seen = Set<String>()
@@ -235,11 +241,15 @@ enum FrontTextReader {
                 }
                 for c in children(of: el) { collect(c, depth: depth + 1) }
             }
-            collect(webArea ?? win, depth: 0)
+            if webAreas.isEmpty {
+                collect(win, depth: 0)
+            } else {
+                for area in webAreas { collect(area, depth: 0) }
+            }
 
             let total = texts.reduce(0) { $0 + $1.count }
-            DLog.log("read aloud: attempt \(attempt + 1), webArea=\(webArea != nil), \(texts.count) blocks, \(total) chars")
-            if total >= 300 || (attempt == 5 && total > 0) {
+            DLog.log("read aloud: attempt \(attempt + 1), webAreas=\(webAreas.count), \(texts.count) blocks, \(total) chars")
+            if total >= 300 || (attempt == attempts - 1 && total > 0) {
                 var out = ""
                 for t in texts.reversed() {
                     out = t + "\n" + out
@@ -249,6 +259,85 @@ enum FrontTextReader {
             }
         }
         return nil
+    }
+
+    /// Debug aid (`--dump-text <pid> <outfile>`): what the focused window of
+    /// that app exposes to accessibility, as a role histogram plus samples,
+    /// followed by the text windowText would return.
+    static func debugDump(pid: pid_t, prompt: String? = nil) async -> String {
+        let axApp = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        try? await Task.sleep(nanoseconds: 1_000_000_000)
+        var out = ""
+        var err: AXError = .success
+        var winRef: CFTypeRef?
+        err = AXUIElementCopyAttributeValue(axApp, kAXFocusedWindowAttribute as CFString, &winRef)
+        out += "focused window err=\(err.rawValue)\n"
+        guard let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() else {
+            let wins = (attr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+            out += "windows: \(wins.count)\n"
+            return out
+        }
+        // Every window of the app: title, and how much text each web area holds.
+        let wins = (attr(axApp, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
+        out += "windows: \(wins.count)\n"
+        for w in wins {
+            let title = (attr(w, kAXTitleAttribute as String) as? String) ?? "?"
+            out += "  window '\(title)' focused=\(CFEqual(w, winRef))\n"
+            var areas: [AXUIElement] = []
+            var scanned = 0
+            func findAreas(_ el: AXUIElement, depth: Int) {
+                if scanned > 5000 || depth > 30 { return }
+                scanned += 1
+                if (attr(el, kAXRoleAttribute as String) as? String) == "AXWebArea" { areas.append(el) }
+                for c in children(of: el) { findAreas(c, depth: depth + 1) }
+            }
+            findAreas(w, depth: 0)
+            for (i, a) in areas.enumerated() {
+                var n = 0, chars = 0, v = 0
+                func count(_ el: AXUIElement, depth: Int) {
+                    if v > 20000 || depth > 40 { return }
+                    v += 1
+                    let role = (attr(el, kAXRoleAttribute as String) as? String) ?? ""
+                    if role == kAXStaticTextRole as String || role == "AXTextArea",
+                       let s = attr(el, kAXValueAttribute as String) as? String { n += 1; chars += s.count }
+                    for c in children(of: el) { count(c, depth: depth + 1) }
+                }
+                count(a, depth: 0)
+                let t = (attr(a, kAXTitleAttribute as String) as? String) ?? ""
+                let url = (attr(a, "AXURL" as String) as? URL)?.absoluteString ?? ""
+                out += "    webArea \(i): title='\(t)' url=\(url) elements=\(v) texts=\(n) chars=\(chars)\n"
+            }
+        }
+        let win = winRef as! AXUIElement
+        var roles: [String: Int] = [:]
+        var samples: [String] = []
+        var visited = 0
+        func walk(_ el: AXUIElement, depth: Int) {
+            if visited > 20000 || depth > 60 { return }
+            visited += 1
+            let role = (attr(el, kAXRoleAttribute as String) as? String) ?? "?"
+            let sub = (attr(el, kAXSubroleAttribute as String) as? String) ?? ""
+            roles[role + (sub.isEmpty ? "" : "/" + sub), default: 0] += 1
+            for name in [kAXValueAttribute as String, kAXTitleAttribute as String, kAXDescriptionAttribute as String] {
+                if let v = attr(el, name) as? String, v.count > 20, samples.count < 60 {
+                    samples.append("\(String(repeating: " ", count: min(depth, 30)))[\(role)] \(name)=\(String(v.prefix(160)).replacingOccurrences(of: "\n", with: "⏎"))")
+                }
+            }
+            for c in children(of: el) { walk(c, depth: depth + 1) }
+        }
+        walk(win, depth: 0)
+        out += "visited \(visited) elements\nroles:\n"
+        for (k, v) in roles.sorted(by: { $0.value > $1.value }) { out += "  \(v)\t\(k)\n" }
+        out += "samples:\n" + samples.joined(separator: "\n") + "\n"
+        let ax = await axWindowText(pid: pid, maxChars: 100_000)
+        out += "\n=== axWindowText: \(ax?.count ?? -1) chars ===\n" + (ax ?? "(nil)") + "\n"
+        if let prompt, let ax {
+            let after = TextProcessing.answerAfter(prompt: prompt, in: ax).map(TextProcessing.trimPageJunk)
+            out += "\n=== answerAfter(prompt): \(after?.count ?? -1) chars ===\n" + (after ?? "(nil)") + "\n"
+        }
+        return out
     }
 
     @MainActor private static var screenPromptShown = false

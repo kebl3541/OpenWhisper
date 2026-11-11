@@ -393,6 +393,17 @@ struct OpenWhisperMain {
             print("OpenWhisper \(v)")
             exit(0)
         }
+        if let i = args.firstIndex(of: "--dump-text"), args.count > i + 2, let pid = pid_t(args[i + 1]) {
+            let path = args[i + 2]
+            let sema = DispatchSemaphore(value: 0)
+            Task.detached {
+                let text = await FrontTextReader.debugDump(pid: pid, prompt: args.count > i + 3 ? args[i + 3] : nil)
+                try? text.write(toFile: path, atomically: true, encoding: .utf8)
+                sema.signal()
+            }
+            sema.wait()
+            exit(0)
+        }
         if let i = args.firstIndex(of: "--transcribe"), args.count > i + 1 {
             let path = args[i + 1]
             let sema = DispatchSemaphore(value: 0)

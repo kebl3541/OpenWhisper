@@ -147,14 +147,16 @@ enum TextProcessing {
     static let talkOnCommands: Set<String> = [
         "talk mode", "talk mode on", "talkmode", "talkmode on",
         "voice mode", "voice mode on", "torque mode",
+        "read mode", "read mode on", "reading mode", "reading mode on",
     ]
     static let talkOffCommands: Set<String> = [
         "talk mode off", "talkmode off", "voice mode off", "text mode",
         "stop talk mode", "stop talkmode", "talk mode of",
+        "read mode off", "reading mode off", "stop read mode", "stop reading mode",
     ]
     static let readCommands: Set<String> = [
         "read it to me", "read to me", "read it", "read this", "read that",
-        "read the answer", "read aloud", "read it aloud", "read it out loud",
+        "read the answer", "read the reply", "read more", "read again", "read aloud", "read it aloud", "read it out loud",
         "read out loud", "leggi", "leggimelo", "leggilo", "leggimi la risposta",
     ]
     static let stopReadCommands: Set<String> = [
@@ -207,6 +209,66 @@ enum TextProcessing {
         if newlineCommands.contains(normalized) { return .newline(1) }
         if italianCommands.contains(normalized) { return .languageItalian }
         if englishCommands.contains(normalized) { return .languageEnglish }
+        return nil
+    }
+
+    /// A regex pattern matching `s` with any run of whitespace where the
+    /// original had one, so text read back from an accessibility tree or OCR
+    /// (which breaks lines wherever the layout did) still matches the prompt.
+    static func flexiblePattern(_ s: String) -> String {
+        // Dictation types straight quotes; chat UIs often render them curly.
+        func token(_ t: Substring) -> String {
+            t.map { ch -> String in
+                switch ch {
+                case "'", "\u{2019}", "\u{2018}": return "['\u{2019}\u{2018}]"
+                case "\"", "\u{201C}", "\u{201D}": return "[\"\u{201C}\u{201D}]"
+                default: return NSRegularExpression.escapedPattern(for: String(ch))
+                }
+            }.joined()
+        }
+        return s.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .map(token)
+            .joined(separator: "\\s+")
+    }
+
+    private static func lastFlexibleMatch(of key: String, in text: String) -> Range<String.Index>? {
+        guard let re = try? NSRegularExpression(pattern: flexiblePattern(key), options: [.caseInsensitive]) else { return nil }
+        let all = re.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        return all.last.flatMap { Range($0.range, in: text) }
+    }
+
+    /// The answer that follows the user's own prompt in a window's text, or
+    /// nil when the prompt cannot be found. The whole prompt is skipped, not
+    /// just its first line: reading "the text after the first 60 characters"
+    /// read the rest of the user's own dictation back to them. Shorter
+    /// prefixes are tried for OCR'd or partly scrolled-away prompts, and the
+    /// prompt's tail is then skipped too when it shows up shortly after.
+    static func answerAfter(prompt: String, in full: String) -> String? {
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard p.count > 10 else { return nil }
+        var keys = [p]
+        for len in [60, 40, 25] where p.count > len { keys.append(String(p.prefix(len))) }
+        for key in keys {
+            guard let r = lastFlexibleMatch(of: key, in: full) else { continue }
+            var cut = r.upperBound
+            if key.count < p.count {
+                // Matched only the start of the prompt: skip the rest of it
+                // too, if its ending shows up soon after (shorter endings
+                // tolerate OCR misreads near the end).
+                let windowEnd = full.index(cut, offsetBy: p.count * 2, limitedBy: full.endIndex) ?? full.endIndex
+                let window = String(full[cut..<windowEnd])
+                for tailLen in [30, 20, 12] where p.count > tailLen {
+                    let tail = String(p.suffix(tailLen))
+                    if let re = try? NSRegularExpression(pattern: flexiblePattern(tail), options: [.caseInsensitive]),
+                       let m = re.firstMatch(in: window, range: NSRange(window.startIndex..., in: window)),
+                       let tr = Range(m.range, in: window) {
+                        cut = full.index(cut, offsetBy: window.distance(from: window.startIndex, to: tr.upperBound))
+                        break
+                    }
+                }
+            }
+            return String(full[cut...])
+        }
         return nil
     }
 
@@ -334,11 +396,29 @@ enum TextProcessing {
         return best
     }
 
+    /// Whole lines that are status chrome in the Claude desktop Code tab
+    /// ("Ran 4 commands", "Recalled a memory, ran 14 commands", "14 minutes ago").
+    static let statusLineRegex = try! NSRegularExpression(
+        pattern: "^[,\\s]*((recalled|read|edited|ran|searched) [^\\n]{0,60}?(memor(y|ies)|files?|commands?|results?)|\\d+ (seconds?|minutes?|hours?|days?) ago|just now)[,.\\s]*$",
+        options: [.caseInsensitive])
+
     static func trimPageJunk(_ s: String) -> String {
-        var out = s
+        // The Claude desktop app prefixes each reply with a one-line
+        // notification copy ("Claude responded: <first sentence>"); drop it
+        // so the opening is not heard twice, along with its status lines.
+        var out = s.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { line in
+                if line.hasPrefix("Claude responded: ") { return false }
+                let l = String(line)
+                return statusLineRegex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)) == nil
+            }
+            .joined(separator: "\n")
         for marker in ["\nRelated", "\nSources", "Ask a follow-up", "Ask anything",
                        "\nPeople also ask", "\nFeedback", "\nSearch instead",
-                       "\nDive deeper", "\nExport", "\nRewrite"] {
+                       "\nDive deeper", "\nExport", "\nRewrite",
+                       // Claude desktop Code tab: composer and pane chrome below the transcript.
+                       "\nChat mode\n", "\nFast mode off\n", "\nFast mode on\n",
+                       "\nBrowse with Claude\n", "\nArrow keys move the tile"] {
             if let r = out.range(of: marker, options: .caseInsensitive) {
                 out = String(out[..<r.lowerBound])
             }
@@ -420,6 +500,21 @@ func runSelfTests() -> Int {
     expect(T.parseCommand("invia") == .send, "cmd: send italian")
     expect(T.parseCommand("scratch that") == .scratch, "cmd: scratch")
     expect(T.parseCommand("read it to me") == .read, "cmd: read")
+    expect(T.parseCommand(T.normalizeCommand("Read more.")) == .read, "cmd: read more")
+    expect(T.parseCommand("read mode") == .talkOn && T.parseCommand("read mode off") == .talkOff, "cmd: read mode on/off")
+
+    let prompt = "Please explain what entropy is in two sentences, and keep it simple for me."
+    let page = "Sidebar\nPlease explain what entropy is in\ntwo sentences, and keep it simple for\nme.\nEntropy measures disorder. That is all.\nReply…"
+    expect(T.answerAfter(prompt: prompt, in: page) == "\nEntropy measures disorder. That is all.\nReply…", "answerAfter: whole prompt skipped across wrapped lines")
+    let ocr = "Sidebar\nPlease explain what entropy is in\ntwo sentencas, and keep it simple for\nme.\nEntropy measures disorder."
+    expect(T.answerAfter(prompt: prompt, in: ocr) == "\nEntropy measures disorder.", "answerAfter: OCR typo mid-prompt still skips the prompt's tail")
+    expect(T.answerAfter(prompt: prompt, in: "Nothing matching here at all") == nil, "answerAfter: nil when prompt absent")
+    expect(T.answerAfter(prompt: "I don't know what I propose today.", in: "You said: I don\u{2019}t know what I propose today.\nThat is fine.") == "\nThat is fine.", "answerAfter: curly apostrophe in the page matches a straight one")
+    expect(T.trimPageJunk("Claude responded: Hello there.\nHello there. More.\nChat mode\nFable\nHigh") == "Hello there. More.", "trimPageJunk: Claude desktop chrome and notification line dropped")
+    expect(T.trimPageJunk("I like chat mode a lot.\nReally.") == "I like chat mode a lot.\nReally.", "trimPageJunk: 'chat mode' inside prose kept")
+    expect(T.trimPageJunk("14 minutes ago\nFirst line.\nRecalled a memory\n, ran 14 commands\nRecalled a memory, ran 14 commands\nSecond line.\nRan 4 commands\nI ran 4 commands myself.") == "First line.\nSecond line.\nI ran 4 commands myself.", "trimPageJunk: Code tab status lines dropped, prose kept")
+    expect(T.answerAfter(prompt: "short one", in: "short one answer") == nil, "answerAfter: too-short prompt is not an anchor")
+    expect(T.answerAfter(prompt: prompt, in: prompt + " Answer A. " + prompt + " Answer B.") == " Answer B.", "answerAfter: anchors on the LAST occurrence")
     expect(T.parseCommand("leggi") == .read, "cmd: read italian")
     expect(T.parseCommand("stop") == .stopRead, "cmd: bare stop is stopRead")
     expect(T.parseCommand("stop talking") == .stopRead, "cmd: stop talking")
