@@ -19,6 +19,12 @@ private func fixedRegex(pattern: String, options: NSRegularExpression.Options) -
 // MARK: - Pure text processing (no app state; exercised by --selftest)
 
 enum TextProcessing {
+    /// Daniel is never offered, picked automatically or honoured as a saved
+    /// setting. Better versions carry a suffix, as in "Daniel (Enhanced)".
+    static func isOfferedVoice(_ name: String) -> Bool {
+        !name.lowercased().hasPrefix("daniel")
+    }
+
     /// Lowercase, letters and spaces only — the canonical form voice
     /// commands are matched against.
     static func normalizeCommand(_ s: String) -> String {
