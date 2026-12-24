@@ -1,0 +1,40 @@
+# Run through ./check.sh, which uses a fixed SwiftLint version.
+# The aim is catching mistakes. Rules about naming and layout taste are off,
+# and the size limits sit just above today's largest pieces so that they
+# stop growth without demanding a rewrite.
+included:
+  - Sources
+disabled_rules:
+  - identifier_name
+  - trailing_comma
+  - statement_position
+  - control_statement
+opt_in_rules:
+  - contains_over_first_not_nil
+  - discouraged_optional_boolean
+  - empty_count
+  - empty_string
+  - fatal_error_message
+  - first_where
+  - identical_operands
+  - last_where
+  - overridden_super_call
+  - unowned_variable_capture
+  - weak_delegate
+line_length:
+  warning: 200
+  ignores_urls: true
+  ignores_comments: true
+  ignores_interpolated_strings: true
+file_length:
+  warning: 1500
+type_body_length:
+  warning: 1200
+function_body_length:
+  warning: 260
+cyclomatic_complexity:
+  warning: 60
+function_parameter_count:
+  warning: 13
+nesting:
+  function_level: 4

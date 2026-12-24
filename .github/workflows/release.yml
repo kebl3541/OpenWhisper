@@ -15,19 +15,19 @@ jobs:
   release:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Build
-        run: ./build.sh
-
-      - name: Self tests
-        run: ./OpenWhisper.app/Contents/MacOS/OpenWhisper --selftest
+      - name: All checks, then build the app
+        run: ./check.sh
 
       - name: Zip app
         run: ditto -c -k --keepParent OpenWhisper.app "OpenWhisper-${GITHUB_REF_NAME//\//-}.zip"
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: OpenWhisper-*.zip
           generate_release_notes: true

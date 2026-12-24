@@ -21,9 +21,25 @@ say -v Samantha -o /tmp/t.aiff "testing one two three"
 ./OpenWhisper.app/Contents/MacOS/OpenWhisper --transcribe /tmp/t.aiff
 ```
 
-CI (GitHub Actions, `macos-26` runners) builds and runs the self-test
-suite on every push; tagging `v*` builds, tests, zips, and publishes a
-GitHub release.
+Before pushing, run every check with one command:
+
+```
+./check.sh
+```
+
+It lints the Swift code (SwiftLint, settings in `.swiftlint.yml`), the
+workflows and the scripts, scans the Git history for secrets, compiles with
+warnings as errors, runs the self tests, requires at least 85% of the
+decision logic in `TextProcessing.swift` to be covered, and builds and
+verifies the app. The tools are downloaded once at fixed versions and
+checked against their checksums. To run the quick version automatically
+before each push: `git config core.hooksPath .githooks`.
+
+GitHub Actions runs the same script on every push to main, on every pull
+request and once a week; tagging `v*` runs it again, then zips the app and
+publishes a release. What it cannot test is the microphone, typing into
+other apps and "lock in", which need a real Mac with permissions: try those
+by hand after changing `Controller.swift`, `Speech.swift` or `Lock.swift`.
 
 The app is signed with a local self-signed certificate so the microphone
 and Accessibility grants survive rebuilds. Building unsigned (the ad-hoc

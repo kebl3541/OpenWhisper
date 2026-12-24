@@ -3,3 +3,4 @@ OpenWhisper.app/
 .DS_Store
 
 /OpenWhisper
+.tools/
