@@ -368,6 +368,18 @@ final class ListeningController {
         return false
     }
 
+    /// The text being read when someone talked over it, until each engine has
+    /// delivered the phrase that mixes both voices.
+    private struct TalkedOver {
+        let words: String, heard: Int, at = Date()
+        func cut(_ s: String) -> String {
+            // A phrase finishing much later is not the one that mixed them.
+            guard Date().timeIntervalSince(at) < 15 else { return s }
+            return TextProcessing.withoutOwnVoice(s, ownWords: words, heardWords: heard)
+        }
+    }
+    private var talkedOverPrimary: TalkedOver?
+    private var talkedOverSecondary: TalkedOver?
     private var controlGate = TextProcessing.ControlGate()
 
     /// Speed, voice, pause, repeat, skip. False when there is no reading for
@@ -672,6 +684,8 @@ final class ListeningController {
 
     private func setMuted(_ m: Bool) {
         muted = m
+        talkedOverPrimary = nil
+        talkedOverSecondary = nil
         typedThisUtterance = ""
         typedChunks = []
         clearUtteranceBuffers()
@@ -705,9 +719,22 @@ final class ListeningController {
                           !controlGate.isRepeat(cmd, secondary: false, now: Date()),
                           controlReading(cmd) {
                     controlGate.acted(cmd, primaryFinal: false, now: Date())
+                } else if Defaults.interruptByTalking, !muted, SpeechOut.shared.isSpeaking,
+                          SpeechOut.shared.canTellVoicesApart(locale: currentLocaleID),
+                          TextProcessing.isTalkingOver(v, ownWords: SpeechOut.shared.wordsReadSoFar) {
+                    DLog.log("talked over: stopping the reading, keeping the words")
+                    talkedOverPrimary = TalkedOver(words: SpeechOut.shared.wordsReadSoFar,
+                                                   heard: v.split(separator: " ").count)
+                    talkedOverSecondary = secondaryLocale == nil ? nil : talkedOverPrimary
+                    answerWatcher?.cancel()
+                    answerWatcher = nil
+                    SpeechOut.shared.yieldToSpeaker()
                 }
                 return
             }
+            // Our own voice may still lead this partial; its words are not
+            // commands.
+            let text = talkedOverPrimary?.cut(text) ?? text
             // Instant mute from the live partial transcript — during
             // continuous media audio there may never be a clean final.
             if !muted {
@@ -736,7 +763,11 @@ final class ListeningController {
         }
         volatilePreview = ""
         lastFinalAt = Date()
-        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let own = secondary ? talkedOverSecondary : talkedOverPrimary {
+            cleaned = own.cut(cleaned)
+            if secondary { talkedOverSecondary = nil } else { talkedOverPrimary = nil }
+        }
         guard !cleaned.isEmpty else { return }
         // Sessions are long-lived now; a final belonging to an already
         // committed utterance (no new voice since) must not leak into the next.
@@ -1124,6 +1155,8 @@ final class ListeningController {
         // The old engine will never finalize its partial text, and a leftover
         // partial blocks the commit of words already recognized.
         volatilePreview = ""
+        talkedOverPrimary = nil
+        talkedOverSecondary = nil
         let old = session
         session = nil
         feedBox.set(session, session2)
@@ -1169,6 +1202,8 @@ final class ListeningController {
         let old2 = session2
         session = nil
         session2 = nil
+        talkedOverPrimary = nil
+        talkedOverSecondary = nil
         // Discard any session still loading, or it would come alive after this.
         sessionToken += 1
         sessionToken2 += 1

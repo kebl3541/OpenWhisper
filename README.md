@@ -248,7 +248,11 @@ permission. Click it and re-enable.
 **I'm speaking but nothing is typed, and the icon is a blue speaker.**
 The Mac is reading an answer aloud (talk mode), and dictation pauses
 while it speaks so the mic doesn't transcribe its own voice. Say "stop"
-to interrupt the reading, then dictate normally.
+to interrupt the reading, then dictate normally. There is also an
+experimental option to interrupt by simply talking, off by default: it
+usually notices you after five or more words that are not in the text being
+read, and other people or a television can set it off too. See
+`interruptByTalking` in [TECHNICAL.md](TECHNICAL.md).
 
 **It sends my message before I've finished the thought.**
 Settings → drag **Auto-send pause** right. Or turn **Auto-send** off and

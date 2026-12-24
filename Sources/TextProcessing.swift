@@ -223,6 +223,71 @@ enum TextProcessing {
         return nil
     }
 
+    /// Someone is talking over the reading: at least four of the last five
+    /// words heard are not in the text being read. A misheard word or two of
+    /// our own voice stays below that.
+    static func isTalkingOver(_ normalized: String, ownWords: String) -> Bool {
+        let own = Set(ownWords.split(separator: " ").map(String.init))
+        let joined = ownWords.replacingOccurrences(of: " ", with: "")
+        let tail = normalized.split(separator: " ").suffix(5).map(String.init)
+        return tail.filter { !isOwn($0, own: own, joined: joined) }.count >= 4
+    }
+
+    /// Our own voice comes back respelled: "git fetch" as "GitFetch",
+    /// "Controller.swift" as two words, names a letter or two off.
+    private static func isOwn(_ word: String, own: Set<String>, joined: String) -> Bool {
+        if own.contains(word) { return true }
+        guard word.count >= 4 else { return false }
+        if joined.contains(word) { return true }
+        let allowed = word.count / 3
+        return own.contains { abs($0.count - word.count) <= allowed && editDistance($0, word) <= allowed }
+    }
+
+    static func editDistance(_ a: String, _ b: String) -> Int {
+        let b = Array(b)
+        var row = Array(0...b.count)
+        for (i, ca) in a.enumerated() {
+            var diagonal = row[0]
+            row[0] = i + 1
+            for (j, cb) in b.enumerated() {
+                let next = min(row[j] + 1, row[j + 1] + 1, diagonal + (ca == cb ? 0 : 1))
+                diagonal = row[j + 1]
+                row[j + 1] = next
+            }
+        }
+        return row[b.count]
+    }
+
+    /// What the person said, with our own voice cut from the front. Only a
+    /// run of the read text that begins the phrase is cut: people reuse its
+    /// words ("...run the tests again but only the slow ones"), and cutting
+    /// at a later match threw away the start of their sentence. `heardWords`
+    /// is the phrase's length when they were noticed; the four or five words
+    /// that gave them away are never cut.
+    static func withoutOwnVoice(_ heard: String, ownWords: String, heardWords: Int) -> String {
+        let words = heard.split(whereSeparator: { $0.isWhitespace })
+        let norm = words.map { normalizeCommand(String($0)) }
+        let own = " " + ownWords + " "
+        let ownSet = Set(ownWords.split(separator: " ").map(String.init))
+        let joined = ownWords.replacingOccurrences(of: " ", with: "")
+        var limit = min(words.count, max(0, heardWords - 5))
+        // Four of those five were new; when the first was not, it is ours.
+        if heardWords >= 5, limit < words.count, isOwn(norm[limit], own: ownSet, joined: joined) { limit += 1 }
+        var start = 0, i = 0
+        while i + 3 <= words.count, i <= start + (start == 0 ? 1 : 3) {
+            if own.contains(" " + norm[i..<(i + 3)].joined(separator: " ") + " ") { start = i + 3 }
+            i += 1
+        }
+        guard start > 0 else { return heard }
+        // The last words before the person spoke are often misheard.
+        i = start
+        while i < limit, i <= start + 1 {
+            if norm[i].isEmpty || isOwn(norm[i], own: ownSet, joined: joined) { start = i + 1 }
+            i += 1
+        }
+        return words[min(start, limit)...].joined(separator: " ")
+    }
+
     /// One spoken control reaches us several times: as growing partials, as
     /// a final, and again from the second engine. This lets it act once.
     struct ControlGate {
@@ -655,6 +720,20 @@ func runSelfTests() -> Int {
     expect(T.readingControl("the motion is faster") == nil && T.readingControl("then send it") == nil, "reading: other words and commands ignored")
     expect(T.readingControl("say that again") == .repeatSentence && T.readingControl("change your voice") == .changeVoice, "reading: repeat and voice")
     expect(T.readingControl("then repeat that", ownWords: "then repeat that for each file") == nil, "reading: our own voice is not a command")
+    let reading = "entropy measures how spread out energy is in a system"
+    expect(!T.isTalkingOver("entropy measures how spread doubt energy is", ownWords: reading), "talk over: our own misheard voice does not count")
+    expect(!T.isTalkingOver("the file controller swift changed by lines and speech out swift by rungit fetch then", ownWords: "the file controllerswift changed by lines and speechoutswift by run git fetch then rebase"), "talk over: respelled file names are still our own voice")
+    expect(T.editDistance("kitten", "sitting") == 3 && T.editDistance("", "abc") == 3, "edit distance")
+    expect(T.isTalkingOver("entropy measures how wait explain that more simply", ownWords: reading), "talk over: a person's sentence counts")
+    expect(T.withoutOwnVoice("Entropy measures how spread out, wait, please explain it simply.", ownWords: reading, heardWords: 10) == "wait, please explain it simply.", "talk over: our own words are cut from the front")
+    expect(T.withoutOwnVoice("Explain it simply.", ownWords: reading, heardWords: 3) == "Explain it simply.", "talk over: a person's words alone are kept whole")
+    expect(T.withoutOwnVoice("Entropy measures how spread out energy. Can you explain it simply?", ownWords: reading, heardWords: 10) == "Can you explain it simply?", "talk over: the last word read is cut as well")
+    let long = "i want you to run the tests again before the push one of the reviewers found a bug do you want me to change it"
+    for said in ["No wait, before that, I want you to run the tests again but only the slow ones",
+                 "Please rewrite the introduction because one of the reviewers complained",
+                 "Actually yes do that but do you want me to change the settings first"] {
+        expect(T.withoutOwnVoice(said, ownWords: long, heardWords: 6) == said, "talk over: kept whole though it reuses read words")
+    }
     let g0 = Date(timeIntervalSinceReferenceDate: 0)
     var gate = T.ControlGate()
     gate.acted(.faster, primaryFinal: false, now: g0)

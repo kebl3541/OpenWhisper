@@ -94,6 +94,7 @@ defaults write io.github.kebl3541.openwhisper locale en-GB              # speech
 defaults write io.github.kebl3541.openwhisper anyApp -bool true         # type into any app
 defaults write io.github.kebl3541.openwhisper voiceThreshold -float 0.012
 defaults write io.github.kebl3541.openwhisper speechRate -float 0.57     # read-aloud speed, 0.5 is normal
+defaults write io.github.kebl3541.openwhisper interruptByTalking -bool true  # talking over the reading stops it
 defaults write io.github.kebl3541.openwhisper speechVoice Samantha       # preferred read-aloud voice
 defaults write io.github.kebl3541.openwhisper removeFillers -bool false # keep um/uh verbatim
 defaults write io.github.kebl3541.openwhisper dualLanguage -bool true   # second language on

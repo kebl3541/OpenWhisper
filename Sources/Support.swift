@@ -57,8 +57,11 @@ enum Defaults {
         get { d.object(forKey: "speechRate") as? Double ?? 0.5 }
         set { d.set(newValue, forKey: "speechRate") }
     }
-    /// Preferred read-aloud voice, by name ("Samantha"). Used whenever it
-    /// speaks the language of the text; unset means pick automatically.
+    /// Talking over the reading stops it and keeps what was said. Opt-in:
+    /// other people or a television in the room can set it off too.
+    static var interruptByTalking: Bool { d.object(forKey: "interruptByTalking") as? Bool ?? false }
+    /// Preferred read-aloud voice, by name ("Samantha"). A voice of
+    /// another language gives the usual one its accent; unset means automatic.
     static var speechVoice: String? { d.string(forKey: "speechVoice") }
     static var voiceThreshold: Double { d.object(forKey: "voiceThreshold") as? Double ?? 0.012 }
     static var autoReturn: Bool { d.object(forKey: "autoReturn") as? Bool ?? true }

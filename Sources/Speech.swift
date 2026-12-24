@@ -161,6 +161,32 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
         return TextProcessing.normalizeCommand(pieces[lo..<hi].map(\.text).joined(separator: " "))
     }
 
+    /// Like ownWords, reaching back over everything one long recognized
+    /// phrase may contain.
+    var wordsReadSoFar: String {
+        let hi = min(pieces.count, index + 2)
+        return TextProcessing.normalizeCommand(pieces[max(0, index - 12)..<hi].map(\.text).joined(separator: " "))
+    }
+
+    /// Whether our own voice will come back from the recognizer close enough
+    /// to the text to be told from a person's. Not when the voice speaks
+    /// another language than the recognizer, nor around figures, which are
+    /// spoken quite unlike they are written.
+    func canTellVoicesApart(locale: String) -> Bool {
+        guard pieces.indices.contains(index) else { return false }
+        let near = pieces[max(0, index - 2)..<min(pieces.count, index + 2)]
+        guard !near.contains(where: { $0.text.contains(where: \.isNumber) }) else { return false }
+        let voice = Self.bestVoice(language: pieces[index].lang)?.language ?? ""
+        return voice.prefix(2).lowercased() == locale.prefix(2).lowercased()
+    }
+
+    /// Stop because someone is talking: what they say next is dictation, so
+    /// the usual quiet tail after speaking must not swallow it.
+    func yieldToSpeaker() {
+        stop()
+        lastActivityAt = .distantPast
+    }
+
     private var silentSince: Date?
     /// Dictation is ignored while a sentence counts as being spoken, so a
     /// sentence whose end is never reported must not count forever.
@@ -292,8 +318,12 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
     static func bestVoice(language lang: String) -> AVSpeechSynthesisVoice? {
         let matching = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(lang) }
         if let name = Defaults.speechVoice,
-           let chosen = matching.filter({ $0.name.hasPrefix(name) })
-               .max(by: { $0.quality.rawValue < $1.quality.rawValue }) {
+           // A voice of another language may be chosen for its accent; it then
+           // reads the usual language only.
+           let chosen = (lang == Self.language(of: "") ? AVSpeechSynthesisVoice.speechVoices() : matching)
+               .filter({ $0.name.hasPrefix(name) })
+               .max(by: { ($0.language.hasPrefix(lang) ? 1 : 0, $0.quality.rawValue)
+                        < ($1.language.hasPrefix(lang) ? 1 : 0, $1.quality.rawValue) }) {
             return chosen
         }
         // A voice from another language reads the usual language with its own
