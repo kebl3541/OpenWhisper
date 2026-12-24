@@ -110,12 +110,19 @@ final class ListeningController {
     private func startSession() async throws {
         sessionToken += 1
         let token = sessionToken
-        session = try await AnalyzerSession(locale: locale) { [weak self] text, isFinal, conf in
+        let fresh = try await AnalyzerSession(locale: locale) { [weak self] text, isFinal, conf in
             Task { @MainActor in
                 guard let self, self.sessionToken == token else { return }
                 self.handleResult(text: text, isFinal: isFinal, secondary: false, confidence: conf)
             }
         }
+        // A newer start or a pause overtook this one while it was loading.
+        // Installing it anyway would feed an engine whose results are ignored.
+        guard sessionToken == token else {
+            await fresh.teardown()
+            return
+        }
+        session = fresh
         feedBox.set(session, session2)
         sessionStartedAt = Date()
     }
@@ -131,12 +138,17 @@ final class ListeningController {
         }
         sessionToken2 += 1
         let token = sessionToken2
-        session2 = try await AnalyzerSession(locale: secondaryLocale, label: "2nd") { [weak self] text, isFinal, conf in
+        let fresh = try await AnalyzerSession(locale: secondaryLocale, label: "2nd") { [weak self] text, isFinal, conf in
             Task { @MainActor in
                 guard let self, self.sessionToken2 == token else { return }
                 self.handleResult(text: text, isFinal: isFinal, secondary: true, confidence: conf)
             }
         }
+        guard sessionToken2 == token else {
+            await fresh.teardown()
+            return
+        }
+        session2 = fresh
         feedBox.set(session, session2)
     }
 
@@ -251,7 +263,7 @@ final class ListeningController {
     /// fall through to dictation (bare "stop" outside read-aloud, "start
     /// listening" while already unmuted — the commit re-check drops the
     /// latter rather than typing it).
-    private func handleLiveCommand(_ cmd: TextProcessing.Command) -> Bool {
+    private func handleLiveCommand(_ cmd: TextProcessing.Command, secondary: Bool) -> Bool {
         // These work even while muted.
         switch cmd {
         case .pause:
@@ -286,6 +298,8 @@ final class ListeningController {
         }
         if muted {
             if cmd == .resume { setMuted(false) }
+            // Pausing works while muted, so continuing has to as well.
+            else if cmd.controlsReading, SpeechOut.shared.paused { _ = controlReading(cmd) }
             else { DLog.log("muted; ignored a command") }
             return true
         }
@@ -296,7 +310,19 @@ final class ListeningController {
         case .read:
             doReadAloud()
         case .newline(let n):
-            doNewline(n)
+            // Text still waiting to be typed was spoken before this command,
+            // so the break joins it there. Typing the text early instead
+            // would split one message into pieces.
+            // Each engine reports the command itself, so each breaks its own.
+            if secondary {
+                secondaryBuf.addBreak(n)
+            } else if !primaryBuf.isEmpty {
+                primaryBuf.addBreak(n)
+            } else if secondaryBuf.isEmpty {
+                doNewline(n)
+            }
+        case .faster, .slower, .changeVoice, .pauseReading, .continueReading, .repeatSentence, .skipSentence:
+            return controlReading(cmd)
         case .micHeadphone:
             switchMic(builtIn: false)
         case .micBuiltIn:
@@ -342,6 +368,29 @@ final class ListeningController {
         return false
     }
 
+    private var controlGate = TextProcessing.ControlGate()
+
+    /// Speed, voice, pause, repeat, skip. False when there is no reading for
+    /// the phrase to refer to, so it stays dictation.
+    private func controlReading(_ cmd: TextProcessing.Command) -> Bool {
+        let out = SpeechOut.shared
+        guard out.accepts(cmd) else { return false }
+        DLog.log("voice command: reading control \(cmd)")
+        switch cmd {
+        case .faster, .slower:
+            Defaults.speechRate = TextProcessing.steppedRate(Defaults.speechRate, faster: cmd == .faster)
+            out.applyNewSettings()
+        case .changeVoice: out.nextVoice()
+        case .pauseReading: out.pauseReading()
+        case .continueReading: out.continueReading()
+        case .repeatSentence: out.repeatSentence()
+        case .skipSentence: out.skipSentence()
+        default: return false
+        }
+        if !out.isSpeaking { NSSound(named: "Pop")?.play() }
+        return true
+    }
+
     private var pendingReadAfterSend = false
     private var pastedThisCommit = false
     private var answerWatcher: Task<Void, Never>?
@@ -377,6 +426,7 @@ final class ListeningController {
         // polled for minutes and starved the thread pool the speech engine
         // delivers results on — dictation went deaf until they drained.
         answerWatcher?.cancel()
+        SpeechOut.shared.prepareForNewAnswer()
         let gen = SpeechOut.shared.generation
         DLog.log("answer watcher: started (pid \(pid))")
         answerWatcher = Task.detached {
@@ -648,9 +698,13 @@ final class ListeningController {
             // answer once muted the app through exactly that gap.
             if SpeechOut.shared.recentlySpeaking {
                 let v = normalizeCommand(text)
-                if v.contains("stop") || v.contains("shut up") || v.contains("quiet") || v.contains("silence") {
+                if TextProcessing.isInterruption(v) {
                     DLog.log("instant stop (volatile)")
                     SpeechOut.shared.stop()
+                } else if let cmd = TextProcessing.readingControl(v, ownWords: SpeechOut.shared.ownWords),
+                          !controlGate.isRepeat(cmd, secondary: false, now: Date()),
+                          controlReading(cmd) {
+                    controlGate.acted(cmd, primaryFinal: false, now: Date())
                 }
                 return
             }
@@ -693,19 +747,36 @@ final class ListeningController {
 
         let command = normalizeCommand(cleaned)
         let parsed = TextProcessing.parseCommand(command)
+        let control = TextProcessing.readingControl(command, ownWords: SpeechOut.shared.ownWords)
+        if let control, controlGate.isRepeat(control, secondary: secondary, now: Date()) {
+            if !secondary { controlGate.sawPrimaryFinal() }
+            return
+        }
         // While the Mac itself is speaking (or just finished), the mic may
         // be hearing our own voice — accept only "stop", ignore the rest.
         if SpeechOut.shared.recentlySpeaking {
             if parsed == .stopRead {
                 DLog.log("voice command: stop reading")
                 SpeechOut.shared.stop()
+            } else if let control, controlReading(control) {
+                controlGate.acted(control, primaryFinal: !secondary, now: Date())
             } else {
                 DLog.log("ignoring speech while reading aloud (\(cleaned.count) chars)")
             }
             return
         }
-        if !secondary, let remainder = wakeRemainder(of: cleaned) {
+        // Already talking to Claude and mid-thought: "fix this, okay Claude,
+        // and run it" is dictation. Waking here threw away the words before.
+        let midDictation = !muted && frontmostIsWakeTarget()
+            && (!primaryBuf.isEmpty || TextProcessing.hasTextBeforeWake(cleaned))
+        if !secondary, !midDictation, let remainder = wakeRemainder(of: cleaned) {
             handleWake(remainder: remainder)
+            return
+        }
+        // A paused reading is silent, so "stop" arrives as an ordinary phrase.
+        if parsed == .stopRead, SpeechOut.shared.paused {
+            DLog.log("voice command: stop reading (paused)")
+            stopReading()
             return
         }
         // A watcher waiting silently for the next piece of an answer can be
@@ -715,7 +786,7 @@ final class ListeningController {
             stopReading()
             return
         }
-        if let parsed, handleLiveCommand(parsed) { return }
+        if let parsed, handleLiveCommand(parsed, secondary: secondary) { return }
         if muted {
             DLog.log("muted; ignored a phrase (\(cleaned.count) chars)")
             return
@@ -764,7 +835,7 @@ final class ListeningController {
     }
 
     private func doNewline(_ n: Int) {
-        if (Defaults.anyApp || isAllowedFrontmost()), Typist.axTrusted() {
+        if !isCallAppFrontmost(), (Defaults.anyApp || isAllowedFrontmost()), Typist.axTrusted() {
             DLog.log("voice command: newline x\(n)")
             for _ in 0..<n { Typist.pressKey(36, flags: .maskShift) } // Shift+Return: newline, not send
         }
@@ -797,6 +868,7 @@ final class ListeningController {
     }
 
     private func tick() {
+        SpeechOut.shared.recoverIfStuck()
         guard state == .listening else { return }
         // The gating constants live in TextProcessing.commitDecision, where
         // they are pure and covered by regression tests.
@@ -903,7 +975,7 @@ final class ListeningController {
         if !chosen.isEmpty {
             // Same protection for the wake phrase: if the winning engine's
             // buffer still starts with "hey claude", type only the remainder.
-            if let rem = TextProcessing.wakeRemainder(of: chosen) {
+            if !TextProcessing.hasTextBeforeWake(chosen), let rem = TextProcessing.wakeRemainder(of: chosen) {
                 DLog.log("commit: stripping wake phrase from assembled utterance")
                 chosen = rem
             }
@@ -932,6 +1004,8 @@ final class ListeningController {
                 setTalkMode(TextProcessing.parseCommand(normalizeCommand(chosen)) == .talkOn)
                 DLog.log("commit: assembled utterance is a talk-mode command")
                 chosen = ""
+            case .faster, .slower, .changeVoice, .pauseReading, .continueReading, .repeatSentence, .skipSentence:
+                if let cmd = TextProcessing.parseCommand(normalizeCommand(chosen)), controlReading(cmd) { chosen = "" }
             case .micHeadphone:
                 switchMic(builtIn: false)
                 chosen = ""
@@ -986,11 +1060,18 @@ final class ListeningController {
         if canType, force || (Defaults.effectiveAutoReturn && isAllowedFrontmost() && !chosen.isEmpty) {
             let watch = (pendingReadAfterSend || Defaults.talkMode) && !typedThisUtterance.isEmpty
             let prompt = typedThisUtterance
+            // Once sent, there is nothing left for "scratch that" to delete;
+            // its backspaces would eat whatever is drafted next.
+            typedChunks = []
+            typedThisUtterance = ""
             let send = { [weak self] in
                 guard let self else { return }
                 DLog.log("commit: pressing Return")
                 Typist.pressReturn()
                 if watch { self.startAnswerWatcher(prompt: prompt) }
+                // A reading left paused is over once the talk moves on, or a
+                // much later "go on" would revive it instead of being typed.
+                else { SpeechOut.shared.prepareForNewAnswer() }
             }
             if pastedThisCommit {
                 // Paste mode posts Cmd+V on a short delay; a Return sent now
@@ -1021,6 +1102,7 @@ final class ListeningController {
             await old?.teardown()
             guard let self, self.state == .listening else { return }
             for attempt in 1...5 {
+                guard self.state == .listening else { return }
                 do {
                     try await self.startSecondarySession()
                     return
@@ -1039,6 +1121,9 @@ final class ListeningController {
         // overlapping rotation meanwhile.
         sessionStartedAt = Date()
         lastResultAt = Date()
+        // The old engine will never finalize its partial text, and a leftover
+        // partial blocks the commit of words already recognized.
+        volatilePreview = ""
         let old = session
         session = nil
         feedBox.set(session, session2)
@@ -1047,6 +1132,7 @@ final class ListeningController {
             await old?.teardown()
             guard let self, self.state == .listening else { return }
             for attempt in 1...5 {
+                guard self.state == .listening else { return }
                 do {
                     try await self.startSession()
                     return
@@ -1083,6 +1169,9 @@ final class ListeningController {
         let old2 = session2
         session = nil
         session2 = nil
+        // Discard any session still loading, or it would come alive after this.
+        sessionToken += 1
+        sessionToken2 += 1
         feedBox.set(nil, nil)
         Task {
             await old?.teardown()

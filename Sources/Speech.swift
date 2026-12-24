@@ -102,12 +102,26 @@ final class AnalyzerSession {
 
 // MARK: - Read-aloud: extract frontmost window text via AX and speak it
 
+/// Lets a late callback be matched to the utterance it belongs to.
+final class NumberedUtterance: AVSpeechUtterance {
+    var serial = 0
+}
+
+/// Reads text aloud one sentence at a time. Holding the queue here, rather
+/// than in the synthesizer, is what lets speed, voice, pause, repeat and
+/// skip act on the sentence being spoken.
 @MainActor
 final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
     static let shared = SpeechOut()
     private let synth = AVSpeechSynthesizer()
-    var isSpeaking: Bool { synth.isSpeaking }
+    private var pieces: [(text: String, lang: String)] = []
+    private var index = 0
+    private var serial = 0
+    private var currentSerial: Int?
+    private(set) var paused = false
     private var lastActivityAt = Date.distantPast
+
+    var isSpeaking: Bool { currentSerial != nil }
 
     private override init() {
         super.init()
@@ -125,38 +139,172 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
         isSpeaking || Date().timeIntervalSince(lastActivityAt) < 1.5
     }
 
+    /// Whether the phrase can refer to the reading right now. Otherwise it is
+    /// dictation: "go on" after an answer ends is a message to send.
+    func accepts(_ cmd: TextProcessing.Command) -> Bool {
+        switch cmd {
+        case .pauseReading: return isSpeaking
+        case .continueReading: return paused
+        case .skipSentence: return isSpeaking || paused
+        case .repeatSentence:
+            return isSpeaking || paused
+                || (!pieces.isEmpty && Date().timeIntervalSince(lastActivityAt) < 20)
+        default: return cmd.controlsReading
+        }
+    }
+
+    /// Normalized text around the current sentence, i.e. what the mic may be
+    /// hearing from our own speakers.
+    var ownWords: String {
+        guard !pieces.isEmpty else { return "" }
+        let lo = max(0, index - 1), hi = min(pieces.count, index + 2)
+        return TextProcessing.normalizeCommand(pieces[lo..<hi].map(\.text).joined(separator: " "))
+    }
+
+    private var silentSince: Date?
+    /// Dictation is ignored while a sentence counts as being spoken, so a
+    /// sentence whose end is never reported must not count forever.
+    func recoverIfStuck() {
+        guard let n = currentSerial, !synth.isSpeaking else { silentSince = nil; return }
+        guard let since = silentSince else { silentSince = Date(); return }
+        if Date().timeIntervalSince(since) > 2 {
+            DLog.log("reading: sentence end never reported, moving on")
+            silentSince = nil
+            ended(n, finished: true)
+        }
+    }
+
     func speak(_ text: String) {
         stop()
         enqueue(text)
     }
 
     func enqueue(_ text: String) {
-        lastActivityAt = Date()
-        let utt = AVSpeechUtterance(string: text)
-        if let v = Self.bestVoice(for: text) { utt.voice = v }
-        synth.speak(utt)
+        let clean = TextProcessing.speakable(text)
+        guard !clean.isEmpty else { return }
+        // One language per chunk: a lone sentence is too short to judge.
+        let lang = Self.language(of: clean)
+        pieces += TextProcessing.sentences(in: clean).map { ($0, lang) }
+        if currentSerial == nil, !paused { playCurrent() }
     }
 
     func stop() {
         generation += 1
+        pieces = []
+        index = 0
+        paused = false
+        silence()
+    }
+
+    /// A new answer is coming: drop a finished or paused earlier reading.
+    func prepareForNewAnswer() {
+        guard !isSpeaking else { return }
+        pieces = []
+        index = 0
+        paused = false
+    }
+
+    func pauseReading() {
+        guard isSpeaking else { return }
+        paused = true
+        silence()
+    }
+
+    func continueReading() {
+        guard paused else { return }
+        paused = false
+        playCurrent()
+    }
+
+    /// The sentence before the one being read; after the end, the last one.
+    func repeatSentence() { jump(to: index - 1) }
+    func skipSentence() { jump(to: index + 1) }
+    /// Re-reads the current sentence so a new speed or voice is heard now.
+    func applyNewSettings() { if isSpeaking { jump(to: index) } }
+
+    private func jump(to target: Int) {
+        guard !pieces.isEmpty else { return }
+        paused = false
+        silence()
+        index = min(max(target, 0), pieces.count)
+        playCurrent()
+    }
+
+    private func silence() {
         lastActivityAt = Date()
+        currentSerial = nil
         synth.stopSpeaking(at: .immediate)
+    }
+
+    private func playCurrent() {
+        guard index < pieces.count else { return }
+        let piece = pieces[index]
+        lastActivityAt = Date()
+        serial += 1
+        currentSerial = serial
+        let utt = NumberedUtterance(string: piece.text)
+        utt.serial = serial
+        if let v = Self.bestVoice(language: piece.lang) { utt.voice = v }
+        utt.rate = min(max(Float(Defaults.speechRate), AVSpeechUtteranceMinimumSpeechRate),
+                       AVSpeechUtteranceMaximumSpeechRate)
+        synth.speak(utt)
+    }
+
+    private func ended(_ which: Int, finished: Bool) {
+        // Callbacks from a sentence we already moved away from are ignored.
+        guard which == currentSerial else { return }
+        lastActivityAt = Date()
+        currentSerial = nil
+        guard finished else { return }
+        index += 1
+        playCurrent()
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
-        Task { @MainActor in SpeechOut.shared.lastActivityAt = Date() }
+        let n = (utterance as? NumberedUtterance)?.serial ?? -1
+        Task { @MainActor in SpeechOut.shared.ended(n, finished: true) }
     }
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didCancel utterance: AVSpeechUtterance) {
-        Task { @MainActor in SpeechOut.shared.lastActivityAt = Date() }
+        let n = (utterance as? NumberedUtterance)?.serial ?? -1
+        Task { @MainActor in SpeechOut.shared.ended(n, finished: false) }
     }
 
-    static func bestVoice(for text: String) -> AVSpeechSynthesisVoice? {
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(String(text.prefix(400)))
-        let lang = recognizer.dominantLanguage?.rawValue ?? "en"
+    private static func language(of text: String) -> String {
+        let usual = String((Defaults.localeOverride ?? Locale.current.language.languageCode?.identifier ?? "en").prefix(2)).lowercased()
+        return TextProcessing.spokenLanguage(of: text, usual: usual)
+    }
+
+    /// Moves to the next natural voice for the usual language. Novelty
+    /// voices (Bells, Zarvox) live under another identifier and are skipped.
+    func nextVoice() {
+        let lang = pieces.indices.contains(index) ? pieces[index].lang : Self.language(of: "")
+        let names = AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix(lang) && $0.identifier.hasPrefix("com.apple.voice.") }
+            .map(\.name)
+        guard let now = Self.bestVoice(language: lang)?.name, !names.isEmpty else { return }
+        let i = names.firstIndex(of: now) ?? -1
+        Defaults.d.set(names[(i + 1) % names.count], forKey: "speechVoice")
+        applyNewSettings()
+    }
+
+    static func bestVoice(language lang: String) -> AVSpeechSynthesisVoice? {
         let matching = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(lang) }
+        if let name = Defaults.speechVoice,
+           let chosen = matching.filter({ $0.name.hasPrefix(name) })
+               .max(by: { $0.quality.rawValue < $1.quality.rawValue }) {
+            return chosen
+        }
+        // A voice from another language reads the usual language with its own
+        // accent (Thomas gives French-accented English). Text in any other
+        // language keeps a native voice.
+        if let name = Defaults.speechVoice, lang == language(of: ""),
+           let accented = AVSpeechSynthesisVoice.speechVoices()
+               .filter({ $0.name.hasPrefix(name) })
+               .max(by: { $0.quality.rawValue < $1.quality.rawValue }) {
+            return accented
+        }
         return matching.first { $0.quality == .premium }
             ?? matching.first { $0.quality == .enhanced }
             ?? AVSpeechSynthesisVoice(language: lang == "en" ? "en-GB" : lang)

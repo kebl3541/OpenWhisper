@@ -142,7 +142,7 @@ Add "Claude" in front if you like: "Claude, pause listening."
 | "pause listening" / "stop dictation" | Mute. Nothing is typed anywhere. Icon turns orange. |
 | "start listening" / "resume dictation" | Unmute. |
 | "send it" / "send now" / "press enter" | Presses Return immediately, in any app. |
-| "scratch that" / "delete that" / "undo" | Deletes the last phrase it typed so you can re-say it. |
+| "scratch that" / "delete that" / "undo" | Deletes the last phrase it typed, before it is sent, so you can re-say it. |
 | "new line" / "new paragraph" | Line break without sending (Shift+Return). |
 
 **Hands-free Claude**
@@ -159,6 +159,10 @@ Add "Claude" in front if you like: "Claude, pause listening."
 |-----|--------------|
 | "read it to me" / "read this" / "read more" | Reads the front window's text aloud, in any app: the answer to your last message when it is on screen, otherwise the visible text. |
 | "stop" / "stop reading" | Stops the voice instantly. |
+| "speak faster" / "speak slower" | Changes the reading speed straight away. |
+| "change voice" | Switches to the next voice installed on your Mac. |
+| "pause reading" / "continue reading" | Holds the reading and picks it up at the same sentence. |
+| "say that again" / "skip that" | Goes back one sentence, or on to the next. |
 
 **Fixing repeated mistakes**
 

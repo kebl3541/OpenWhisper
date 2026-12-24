@@ -84,14 +84,17 @@ regression tests; see ARCHITECTURE.md.
 
 ## Tuning via defaults
 
-Everything below is also available in the Settings window; the terminal
-is optional. Most values are read live.
+Most of what follows is also available in the Settings window;
+`speechRate` and `speechVoice` are set here or by voice, and the wake
+target only here. Most values are read live.
 
 ```
 defaults write io.github.kebl3541.openwhisper commitDelay -float 0.7    # silence before auto-Return
 defaults write io.github.kebl3541.openwhisper locale en-GB              # speech model (restart app)
 defaults write io.github.kebl3541.openwhisper anyApp -bool true         # type into any app
 defaults write io.github.kebl3541.openwhisper voiceThreshold -float 0.012
+defaults write io.github.kebl3541.openwhisper speechRate -float 0.57     # read-aloud speed, 0.5 is normal
+defaults write io.github.kebl3541.openwhisper speechVoice Samantha       # preferred read-aloud voice
 defaults write io.github.kebl3541.openwhisper removeFillers -bool false # keep um/uh verbatim
 defaults write io.github.kebl3541.openwhisper dualLanguage -bool true   # second language on
 defaults write io.github.kebl3541.openwhisper secondaryLocale it-IT

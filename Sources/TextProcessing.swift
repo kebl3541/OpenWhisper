@@ -15,6 +15,9 @@ enum TextProcessing {
     /// commands are matched against.
     static func normalizeCommand(_ s: String) -> String {
         s.lowercased()
+            .replacingOccurrences(of: "\n", with: " ")
+            // Fold accents ("più" -> "piu") instead of deleting the letter.
+            .folding(options: .diacriticInsensitive, locale: Locale(identifier: "en_US_POSIX"))
             .replacingOccurrences(of: "[^a-z ]", with: "", options: .regularExpression)
             .replacingOccurrences(of: " +", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
@@ -24,15 +27,15 @@ enum TextProcessing {
     // ambiguous ("well", "cioè", "like") stays.
     // The lookahead keeps hyphenated interjections ("uh-huh") intact.
     static let fillerRegex = try! NSRegularExpression(
-        pattern: "\\b(?:um+|uh+m*|erm+|ehm+|hmm+|mmm+)\\b(?![-'’])[,.]?\\s*",
+        pattern: "\\b(?:um+|uh+m*|erm+|ehm+|hmm+|mmm+)\\b(?![-'’])[,.]?[ \\t]*",
         options: [.caseInsensitive])
 
     static func stripFillers(_ s: String) -> String {
         let range = NSRange(s.startIndex..., in: s)
         var out = fillerRegex.stringByReplacingMatches(in: s, range: range, withTemplate: "")
-        out = out.replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
+        out = out.replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
         out = out.replacingOccurrences(of: "^[,.\\s]+", with: "", options: .regularExpression)
-        out = out.replacingOccurrences(of: "\\s+([,.!?])", with: "$1", options: .regularExpression)
+        out = out.replacingOccurrences(of: "[ \\t]+([,.!?])", with: "$1", options: .regularExpression)
         return out.trimmingCharacters(in: .whitespaces)
     }
 
@@ -68,6 +71,9 @@ enum TextProcessing {
               let rightR = Range(m.range(at: 2), in: s) else { return nil }
         let wrong = String(s[wrongR]).lowercased().trimmingCharacters(in: .punctuationCharacters)
         let right = String(s[rightR]).trimmingCharacters(in: .punctuationCharacters)
+        // "Replace it with a table" is an instruction being dictated; storing
+        // it would rewrite every later "it".
+        guard !["it", "this", "that", "them", "these", "those", "the", "a"].contains(wrong) else { return nil }
         guard wrong.split(separator: " ").count <= 3,
               right.split(separator: " ").count <= 3 else { return nil }
         return (wrong, right)
@@ -101,6 +107,14 @@ enum TextProcessing {
     static let wakeRegex = try! NSRegularExpression(
         pattern: "\\b(hey|hi|ok|okay)[ ,]+(claude|claud|cloud|clod)\\b[.,!?:; ]*",
         options: [.caseInsensitive])
+
+    /// True when real words precede the wake phrase ("fix this, okay Claude").
+    static func hasTextBeforeWake(_ text: String) -> Bool {
+        let range = NSRange(text.startIndex..., in: text)
+        guard let m = wakeRegex.firstMatch(in: text, range: range),
+              let matched = Range(m.range, in: text) else { return false }
+        return text[..<matched.lowerBound].contains(where: { $0.isLetter || $0.isNumber })
+    }
 
     /// nil when no wake phrase; otherwise the text spoken after it ("" if none).
     static func wakeRemainder(of text: String) -> String? {
@@ -163,6 +177,83 @@ enum TextProcessing {
         "stop reading", "stop talking", "shut up", "stop", "quiet", "silence",
         "basta", "zitto", "silenzio", "fermati",
     ]
+    static let fasterCommands: Set<String> = [
+        "speak faster", "talk faster", "read faster", "speak slightly faster",
+        "speak a bit faster", "speak a little faster",
+        "leggi piu veloce", "parla piu veloce",
+    ]
+    static let slowerCommands: Set<String> = [
+        "speak slower", "talk slower", "read slower", "speak more slowly",
+        "speak slightly slower", "speak a bit slower", "speak a little slower",
+        "leggi piu lento", "parla piu lento",
+    ]
+    // Meant for the reading only while there is one; see SpeechOut.accepts.
+    static let pauseReadingCommands: Set<String> = [
+        "pause reading", "pause the reading", "hold on", "wait a moment", "pausa lettura",
+    ]
+    static let continueReadingCommands: Set<String> = [
+        "continue reading", "keep reading", "go on", "carry on", "resume reading", "continua a leggere",
+    ]
+    static let repeatCommands: Set<String> = [
+        "say that again", "repeat that", "read that again", "ripeti",
+    ]
+    static let skipCommands: Set<String> = [
+        "skip that", "skip this", "next sentence", "skip ahead", "salta",
+    ]
+    static let voiceCommands: Set<String> = [
+        "change voice", "change the voice", "change your voice", "next voice",
+        "another voice", "use another voice", "use a different voice", "cambia voce",
+    ]
+
+    /// A reading control at the END of what was heard while reading aloud:
+    /// over speakers the mic hears our own voice first, so the phrase rarely
+    /// stands alone. Single words must stand alone. `ownWords` is the
+    /// normalized text being read: a phrase found there is our own voice.
+    static func readingControl(_ normalized: String, ownWords: String = "") -> Command? {
+        func control(_ phrase: String) -> Command? {
+            guard let c = parseCommand(phrase), c.controlsReading,
+                  !(" " + ownWords + " ").contains(" " + phrase + " ") else { return nil }
+            return c
+        }
+        if let c = control(normalized) { return c }
+        let words = normalized.split(separator: " ")
+        for n in [5, 4, 3, 2] where words.count > n {
+            if let c = control(words.suffix(n).joined(separator: " ")) { return c }
+        }
+        return nil
+    }
+
+    /// One spoken control reaches us several times: as growing partials, as
+    /// a final, and again from the second engine. This lets it act once.
+    struct ControlGate {
+        private var last: (cmd: Command, at: Date)?
+        private var primaryFinalSeen = false
+
+        func isRepeat(_ cmd: Command, secondary: Bool, now: Date) -> Bool {
+            guard let last, last.cmd == cmd, now.timeIntervalSince(last.at) < 5 else { return false }
+            return secondary || !primaryFinalSeen
+        }
+        mutating func acted(_ cmd: Command, primaryFinal: Bool, now: Date) {
+            last = (cmd, now)
+            primaryFinalSeen = primaryFinal
+        }
+        mutating func sawPrimaryFinal() { primaryFinalSeen = true }
+    }
+
+    static func sentences(in s: String) -> [String] {
+        let t = NLTokenizer(unit: .sentence)
+        t.string = s
+        return t.tokens(for: s.startIndex..<s.endIndex)
+            .map { s[$0].trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Next read-aloud speed on Apple's 0 to 1 scale, kept where speech
+    /// stays intelligible.
+    static func steppedRate(_ current: Double, faster: Bool) -> Double {
+        faster ? max(current, min(current + 0.03, 0.65))
+               : min(current, max(current - 0.03, 0.35))
+    }
     static let headphoneMicCommands: Set<String> = [
         "headphone mic", "headphones mic", "headphone microphone", "headphones microphone",
         "use headphone mic", "use headphones mic", "switch to headphones", "use the headphones",
@@ -184,6 +275,16 @@ enum TextProcessing {
         case pause, resume, send, scratch, read, stopRead
         case talkOn, talkOff
         case micHeadphone, micBuiltIn
+        case faster, slower, changeVoice
+        case pauseReading, continueReading, repeatSentence, skipSentence
+
+        var controlsReading: Bool {
+            switch self {
+            case .faster, .slower, .changeVoice, .pauseReading, .continueReading,
+                 .repeatSentence, .skipSentence: return true
+            default: return false
+            }
+        }
         case newline(Int)
         case languageItalian, languageEnglish
     }
@@ -203,6 +304,13 @@ enum TextProcessing {
         if stopReadCommands.contains(normalized) { return .stopRead }
         if talkOffCommands.contains(normalized) { return .talkOff }
         if talkOnCommands.contains(normalized) { return .talkOn }
+        if pauseReadingCommands.contains(normalized) { return .pauseReading }
+        if continueReadingCommands.contains(normalized) { return .continueReading }
+        if repeatCommands.contains(normalized) { return .repeatSentence }
+        if skipCommands.contains(normalized) { return .skipSentence }
+        if voiceCommands.contains(normalized) { return .changeVoice }
+        if fasterCommands.contains(normalized) { return .faster }
+        if slowerCommands.contains(normalized) { return .slower }
         if headphoneMicCommands.contains(normalized) { return .micHeadphone }
         if macMicCommands.contains(normalized) { return .micBuiltIn }
         if newParagraphCommands.contains(normalized) { return .newline(2) }
@@ -333,11 +441,15 @@ enum TextProcessing {
         /// Per-character weighted mean; nil when the engine reported none.
         var meanConfidence: Double? { confWeight > 0 ? confSum / confWeight : nil }
         mutating func add(_ piece: String, confidence: Double) {
-            text += (text.isEmpty ? "" : " ") + piece
+            text += (text.isEmpty || text.hasSuffix("\n") ? "" : " ") + piece
             if confidence >= 0 {
                 confSum += confidence * Double(piece.count)
                 confWeight += Double(piece.count)
             }
+        }
+        /// A dictated line break; nothing to break before any words.
+        mutating func addBreak(_ n: Int) {
+            if !text.isEmpty { text += String(repeating: "\n", count: n) }
         }
         mutating func clear() { self = UtteranceBuffer() }
     }
@@ -421,6 +533,40 @@ enum TextProcessing {
         return best
     }
 
+    /// Whole-word check for an interruption while reading aloud. A plain
+    /// substring test stopped the voice at "Christopher" and "quietly".
+    static func isInterruption(_ normalized: String) -> Bool {
+        let words = normalized.split(separator: " ")
+        return words.contains(where: { ["stop", "quiet", "silence"].contains($0) })
+            || (" " + normalized + " ").contains(" shut up ")
+    }
+
+    /// Language to read `text` in. Detection is unreliable on the short
+    /// pieces talk mode streams, and a wrong guess reads English with a
+    /// foreign voice, so another language needs enough text and certainty.
+    static func spokenLanguage(of text: String, usual: String) -> String {
+        guard text.count >= 25 else { return usual }
+        let r = NLLanguageRecognizer()
+        r.processString(String(text.prefix(400)))
+        guard let best = r.languageHypotheses(withMaximum: 1).first, best.value >= 0.85 else { return usual }
+        return best.key.rawValue
+    }
+
+    /// Text as it should be heard: no spelled-out web addresses, no markup.
+    static func speakable(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\[([^\\]]+)\\]\\(https?://[^)\\s]+\\)", with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: "https?://[^\\s)>\\]]*[^\\s)>\\].,;:!?]", with: "link", options: .regularExpression)
+            .replacingOccurrences(of: "\\*\\*|`+", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "(?m)^#{1,6} +", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Lines after which a page holds only chrome. Whole lines only: as bare
+    /// prefixes these cut an answer short at "Sources of error include...".
+    static let endOfAnswerRegex = try! NSRegularExpression(
+        pattern: "\\n[ \\t+]*(related( questions)?|sources|people also ask|feedback|search instead|dive deeper|export|rewrite|ask a follow-up|ask anything)[^\\p{L}\\n]*(?=\\n|$)",
+        options: [.caseInsensitive])
+
     /// Whole lines that are status chrome in the Claude desktop Code tab
     /// ("Ran 4 commands", "Recalled a memory, ran 14 commands", "14 minutes ago").
     static let statusLineRegex = try! NSRegularExpression(
@@ -438,10 +584,11 @@ enum TextProcessing {
                 return statusLineRegex.firstMatch(in: l, range: NSRange(l.startIndex..., in: l)) == nil
             }
             .joined(separator: "\n")
-        for marker in ["\nRelated", "\nSources", "Ask a follow-up", "Ask anything",
-                       "\nPeople also ask", "\nFeedback", "\nSearch instead",
-                       "\nDive deeper", "\nExport", "\nRewrite",
-                       // Claude desktop Code tab: composer and pane chrome below the transcript.
+        if let m = endOfAnswerRegex.firstMatch(in: out, range: NSRange(out.startIndex..., in: out)),
+           let r = Range(m.range, in: out) {
+            out = String(out[..<r.lowerBound])
+        }
+        for marker in [// Claude desktop Code tab: composer and pane chrome below the transcript.
                        "\nChat mode\n", "\nFast mode off\n", "\nFast mode on\n",
                        "\nBrowse with Claude\n", "\nArrow keys move the tile"] {
             if let r = out.range(of: marker, options: .caseInsensitive) {
@@ -496,6 +643,42 @@ func runSelfTests() -> Int {
     expect(T.wakeRemainder(of: "Claude is a model") == nil, "wake: needs greeting word")
     expect(T.wakeRemainder(of: "okay cloud open my notes") == "open my notes", "wake: mishear tolerated")
     expect(T.wakeRemainder(of: "Hey Claude") == "", "wake: empty remainder")
+
+    expect(T.hasTextBeforeWake("Fix the bug, okay Claude, and run it"), "wake: words before the phrase are noticed")
+    expect(!T.hasTextBeforeWake("Hey Claude, run it"), "wake: nothing before a leading phrase")
+    expect(T.parseReplace("Replace it with a table") == nil, "parseReplace: pronoun is dictation, not a correction")
+    expect(!T.isInterruption("christopher spoke quietly and never stopped"), "interrupt: not inside other words")
+    expect(T.isInterruption("please stop") && T.isInterruption("shut up"), "interrupt: whole words work")
+    expect(T.spokenLanguage(of: "No, ma va.", usual: "en") == "en", "voice: short text keeps the usual language")
+    expect(T.spokenLanguage(of: "Questa mattina sono andata al mercato a comprare il pane e la frutta per tutta la famiglia.", usual: "en") == "it", "voice: clear Italian is read in Italian")
+    expect(T.readingControl("entropy measures disorder speak faster") == .faster, "reading: control heard after our own voice")
+    expect(T.readingControl("the motion is faster") == nil && T.readingControl("then send it") == nil, "reading: other words and commands ignored")
+    expect(T.readingControl("say that again") == .repeatSentence && T.readingControl("change your voice") == .changeVoice, "reading: repeat and voice")
+    expect(T.readingControl("then repeat that", ownWords: "then repeat that for each file") == nil, "reading: our own voice is not a command")
+    let g0 = Date(timeIntervalSinceReferenceDate: 0)
+    var gate = T.ControlGate()
+    gate.acted(.faster, primaryFinal: false, now: g0)
+    expect(gate.isRepeat(.faster, secondary: false, now: g0 + 2) && gate.isRepeat(.faster, secondary: true, now: g0 + 2), "gate: one spoken control acts once")
+    expect(!gate.isRepeat(.pauseReading, secondary: false, now: g0 + 2), "gate: a different control still acts")
+    gate.sawPrimaryFinal()
+    expect(!gate.isRepeat(.faster, secondary: false, now: g0 + 2), "gate: saying it again acts again")
+    expect(T.sentences(in: "One thing. Then another? Yes.") == ["One thing.", "Then another?", "Yes."], "reading: split into sentences")
+    expect(T.speakable("See https://example.com/a?b=1. **Bold** and `code`.") == "See link. Bold and code.", "speakable: address and markup removed")
+    expect(T.speakable("# Title\nRead [the guide](https://example.com/x) now") == "Title\nRead the guide now", "speakable: heading and named link")
+    expect(T.trimPageJunk("Two points.\nSources of error include noise.\nExport controls matter.\nSources\nx.com") == "Two points.\nSources of error include noise.\nExport controls matter.", "page junk: prose lines starting with a marker word survive")
+    expect(T.trimPageJunk("Answer.\n+ Ask anything") == "Answer." && T.trimPageJunk("Answer.\nSources 12\nx.com") == "Answer.", "page junk: icon or count beside a marker still trimmed")
+    expect(T.steppedRate(0.30, faster: false) == 0.30 && T.steppedRate(0.70, faster: true) == 0.70, "speed: never steps the wrong way")
+    var broken = T.UtteranceBuffer()
+    broken.addBreak(1)
+    broken.add("Fix the bug.", confidence: 0.9)
+    broken.addBreak(2)
+    broken.add("Um, thanks.", confidence: 0.9)
+    expect(T.stripFillers(broken.text) == "Fix the bug.\n\nthanks.", "buffer: a dictated break stays between its sentences")
+    expect(T.trimPageJunk("You can ask anything here.\nReally.") == "You can ask anything here.\nReally.", "page junk: marker words inside prose survive")
+    expect(T.parseCommand(T.normalizeCommand("Speak slightly faster.")) == .faster, "cmd: speak faster")
+    expect(T.parseCommand(T.normalizeCommand("Parla più lento")) == .slower, "cmd: slower, Italian with accent")
+    expect(T.parseCommand("make the code run faster") == nil, "cmd: faster inside a sentence is dictation")
+    expect(T.steppedRate(0.64, faster: true) == 0.65 && T.steppedRate(0.36, faster: false) == 0.35, "speed: stays in range")
 
     if let cut = T.sentenceBoundary(in: "One. Two") {
         expect(String("One. Two"[..<cut]) == "One. ", "sentence boundary after first sentence")

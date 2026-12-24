@@ -52,6 +52,14 @@ struct SimpleError: Error, CustomStringConvertible {
 enum Defaults {
     static let d = UserDefaults.standard
     static var commitDelay: Double { d.object(forKey: "commitDelay") as? Double ?? 2.0 }
+    /// Read-aloud speed on Apple's 0 to 1 scale; 0.5 is the normal pace.
+    static var speechRate: Double {
+        get { d.object(forKey: "speechRate") as? Double ?? 0.5 }
+        set { d.set(newValue, forKey: "speechRate") }
+    }
+    /// Preferred read-aloud voice, by name ("Samantha"). Used whenever it
+    /// speaks the language of the text; unset means pick automatically.
+    static var speechVoice: String? { d.string(forKey: "speechVoice") }
     static var voiceThreshold: Double { d.object(forKey: "voiceThreshold") as? Double ?? 0.012 }
     static var autoReturn: Bool { d.object(forKey: "autoReturn") as? Bool ?? true }
     static var anyApp: Bool { d.object(forKey: "anyApp") as? Bool ?? false }
@@ -250,6 +258,12 @@ enum Typist {
             chunk.removeAll(keepingCapacity: true)
         }
         for ch in text {
+            // A bare Return would send the message half-written in chat apps.
+            if ch == "\n" {
+                flush()
+                pressKey(36, flags: .maskShift)
+                continue
+            }
             let units = Array(String(ch).utf16)
             if chunk.count + units.count > 16 { flush() }
             chunk.append(contentsOf: units)
