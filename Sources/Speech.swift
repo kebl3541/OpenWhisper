@@ -302,11 +302,16 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
         return TextProcessing.spokenLanguage(of: text, usual: usual)
     }
 
+    /// The installed voices, without the ones this app never uses.
+    private static func offeredVoices() -> [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices().filter { TextProcessing.isOfferedVoice($0.name) }
+    }
+
     /// Moves to the next natural voice for the usual language. Novelty
     /// voices (Bells, Zarvox) live under another identifier and are skipped.
     func nextVoice() {
         let lang = pieces.indices.contains(index) ? pieces[index].lang : Self.language(of: "")
-        let names = AVSpeechSynthesisVoice.speechVoices()
+        let names = Self.offeredVoices()
             .filter { $0.language.hasPrefix(lang) && $0.identifier.hasPrefix("com.apple.voice.") }
             .map(\.name)
         guard let now = Self.bestVoice(language: lang)?.name, !names.isEmpty else { return }
@@ -316,11 +321,11 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     static func bestVoice(language lang: String) -> AVSpeechSynthesisVoice? {
-        let matching = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix(lang) }
+        let matching = offeredVoices().filter { $0.language.hasPrefix(lang) }
         if let name = Defaults.speechVoice,
            // A voice of another language may be chosen for its accent; it then
            // reads the usual language only.
-           let chosen = (lang == Self.language(of: "") ? AVSpeechSynthesisVoice.speechVoices() : matching)
+           let chosen = (lang == Self.language(of: "") ? offeredVoices() : matching)
                .filter({ $0.name.hasPrefix(name) })
                .max(by: { ($0.language.hasPrefix(lang) ? 1 : 0, $0.quality.rawValue)
                         < ($1.language.hasPrefix(lang) ? 1 : 0, $1.quality.rawValue) }) {
@@ -330,14 +335,16 @@ final class SpeechOut: NSObject, AVSpeechSynthesizerDelegate {
         // accent (Thomas gives French-accented English). Text in any other
         // language keeps a native voice.
         if let name = Defaults.speechVoice, lang == language(of: ""),
-           let accented = AVSpeechSynthesisVoice.speechVoices()
+           let accented = offeredVoices()
                .filter({ $0.name.hasPrefix(name) })
                .max(by: { $0.quality.rawValue < $1.quality.rawValue }) {
             return accented
         }
         return matching.first { $0.quality == .premium }
             ?? matching.first { $0.quality == .enhanced }
-            ?? AVSpeechSynthesisVoice(language: lang == "en" ? "en-GB" : lang)
+            // macOS would pick Daniel for British English.
+            ?? (lang == "en" ? matching.first { $0.name.hasPrefix("Samantha") } : nil)
+            ?? AVSpeechSynthesisVoice(language: lang == "en" ? "en-US" : lang)
     }
 }
 

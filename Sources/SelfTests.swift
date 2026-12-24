@@ -29,6 +29,9 @@ func runSelfTests() -> Int {
     expect(T.stripFillers("Ehm, ciao") == "ciao", "filler: Italian ehm")
     expect(T.stripFillers("Hmm.").isEmpty, "filler: lone filler becomes empty")
 
+    expect(!T.isOfferedVoice("Daniel") && !T.isOfferedVoice("Daniel (Enhanced)"), "voices: Daniel is never offered")
+    expect(T.isOfferedVoice("Samantha") && T.isOfferedVoice("Thomas"), "voices: others are offered")
+
     let corr = ["madre": "marginally", "a i": "AI"]
     expect(T.applyCorrections("say madre now", corrections: corr) == "say marginally now", "corrections: word replaced")
     expect(T.applyCorrections("madres", corrections: corr) == "madres", "corrections: word boundary respected")
