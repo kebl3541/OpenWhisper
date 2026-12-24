@@ -7,7 +7,9 @@ produces the whole app. Files map to subsystems:
 |------|------|
 | `Support.swift` | `DLog` (content-free logging), `Defaults` (all settings), CoreAudio device helpers, `Typist` (CGEvent keystroke synthesis), locale/model resolution |
 | `Speech.swift` | `MicCapture` (AVCaptureSession), `AnalyzerSession` (one SpeechAnalyzer engine), `SpeechOut` (TTS), `FrontTextReader` (AX tree + OCR fallback), `CaptionOverlay` |
-| `TextProcessing.swift` | Every pure decision: command vocabularies + `parseCommand`, filler stripping, corrections, wake phrase, `UtteranceBuffer`, `commitDecision`, `pickUtterance`, per-app profile matching — plus the `--selftest` suite that CI runs |
+| `TextProcessing.swift` | Every pure decision: command vocabularies + `parseCommand`, filler stripping, corrections, wake phrase, `UtteranceBuffer`, `commitDecision`, `pickUtterance`, per-app profile matching |
+| `Lock.swift` | "Lock in": finding the text box with the cursor, going back to it for each phrase, and confirming it is the right one before any key press |
+| `SelfTests.swift` | The `--selftest` suite that CI runs |
 | `Storage.swift` | `HistoryStore` (opt-in JSONL), `Journal` (opt-in daily Markdown) |
 | `Controller.swift` | `ListeningController` — session lifecycle, dispatch, commit pipeline, watchdogs; `FeedBox`; `transcribeFile` (CLI) |
 | `UI.swift` | `SettingsWindow`, `HistoryWindow` |

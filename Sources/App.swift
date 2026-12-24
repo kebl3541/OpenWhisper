@@ -194,7 +194,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
            bid != Bundle.main.bundleIdentifier,
            !callAppBundles.contains(bid) {
             let item = makeItem("Auto-send in \(front.localizedName ?? bid)", #selector(toggleFrontApp(_:)))
-            item.state = isAllowedFrontmost() ? .on : .off
+            // The app in the menu title, which is not the target while locked.
+            item.state = allowedTargetPrefixes().contains { bid.lowercased().hasPrefix($0.lowercased()) } ? .on : .off
             item.representedObject = bid
             menu.addItem(item)
         }
@@ -413,7 +414,7 @@ struct OpenWhisperMain {
                     print(text)
                     sema.signal()
                 } catch {
-                    FileHandle.standardError.write("Error: \(error)\n".data(using: .utf8)!)
+                    FileHandle.standardError.write(Data("Error: \(error)\n".utf8))
                     exit(1)
                 }
             }

@@ -143,6 +143,8 @@ Add "Claude" in front if you like: "Claude, pause listening."
 | "start listening" / "resume dictation" | Unmute. |
 | "send it" / "send now" / "press enter" | Presses Return immediately, in any app. |
 | "scratch that" / "delete that" / "undo" | Deletes the last phrase it typed, before it is sent, so you can re-say it. |
+| "lock in" | Keeps your dictation going to the text box where the cursor is now, even if you move to another tab, window or app. For each phrase it goes back there for about half a second, types, and returns you to where you were. If it cannot get back to that box, it stops and plays a low sound. In browsers and the Claude app it also checks that the page or chat is still the same; other apps don't reveal that. While a call app is in front, dictation stays off as usual. |
+| "unlock" | Dictation follows the cursor again. |
 | "new line" / "new paragraph" | Line break without sending (Shift+Return). |
 
 **Hands-free Claude**

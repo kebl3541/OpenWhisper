@@ -49,6 +49,14 @@ struct SimpleError: Error, CustomStringConvertible {
     var description: String { message }
 }
 
+/// The app dictation goes to: the locked one, or else the frontmost.
+enum DictationTarget {
+    nonisolated(unsafe) static var lockedBundleID: String?  // main thread only
+    static var bundleID: String? {
+        lockedBundleID ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    }
+}
+
 enum Defaults {
     static let d = UserDefaults.standard
     static var commitDelay: Double { d.object(forKey: "commitDelay") as? Double ?? 2.0 }
@@ -126,7 +134,7 @@ enum Defaults {
     ///   com.anthropic. '{ commitDelay = 0.7; autoReturn = 1; }'
     static func profileValue(forFrontmostKey key: String) -> Any? {
         TextProcessing.profileValue(
-            bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            bundleID: DictationTarget.bundleID,
             profiles: d.dictionary(forKey: "profileOverrides"), key: key)
     }
     static var effectiveCommitDelay: Double {
@@ -226,7 +234,7 @@ func allowedTargetPrefixes() -> [String] {
 func isAllowedFrontmost() -> Bool {
     // Bundle-id prefixes only. Matching on the app's display name would let
     // any app call itself "Claude…" and receive keystrokes plus auto-Return.
-    guard let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() else { return false }
+    guard let bid = DictationTarget.bundleID?.lowercased() else { return false }
     return allowedTargetPrefixes().contains(where: { bid.hasPrefix($0.lowercased()) })
 }
 
@@ -278,21 +286,31 @@ enum Typist {
     /// a moment after the synthetic Cmd+V, so dictation doesn't destroy
     /// whatever they had copied.
     static func pasteViaClipboard(_ text: String) {
+        let previous = putOnClipboard(text)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+            pressPaste()
+            restoreClipboard(previous, replacing: text)
+        }
+    }
+
+    static func putOnClipboard(_ text: String) -> String? {
         let pb = NSPasteboard.general
         let previous = pb.string(forType: .string)
         pb.clearContents()
         pb.setString(text, forType: .string)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            pressKey(9, flags: .maskCommand) // kVK_ANSI_V
-            if let previous {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-                    let pb = NSPasteboard.general
-                    // Don't fight the user if they copied something newer meanwhile.
-                    if pb.string(forType: .string) == text {
-                        pb.clearContents()
-                        pb.setString(previous, forType: .string)
-                    }
-                }
+        return previous
+    }
+
+    static func pressPaste() { pressKey(9, flags: .maskCommand) } // kVK_ANSI_V
+
+    static func restoreClipboard(_ previous: String?, replacing text: String) {
+        guard let previous else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            let pb = NSPasteboard.general
+            // Don't fight the user if they copied something newer meanwhile.
+            if pb.string(forType: .string) == text {
+                pb.clearContents()
+                pb.setString(previous, forType: .string)
             }
         }
     }
@@ -340,4 +358,3 @@ func ensureModelInstalled(locale: Locale, progressNote: @escaping @Sendable (Str
         try await req.downloadAndInstall()
     }
 }
-

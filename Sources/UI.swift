@@ -375,4 +375,3 @@ final class HistoryWindow: NSObject, NSTableViewDataSource, NSTableViewDelegate 
         }
     }
 }
-

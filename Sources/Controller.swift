@@ -27,7 +27,6 @@ final class FeedBox: @unchecked Sendable {
     }
 }
 
-
 @MainActor
 final class ListeningController {
     enum State: Equatable { case starting, downloadingModel, listening, paused, failed(String) }
@@ -309,6 +308,21 @@ final class ListeningController {
             commitUtterance(force: true)
         case .read:
             doReadAloud()
+        case .lockIn, .unlock:
+            if let last = lastLockCommand, last.secondary != secondary, Date().timeIntervalSince(last.at) < 5 {
+                return true
+            }
+            if cmd == .lockIn {
+                lastLockCommand = (secondary, Date())
+                lockIn()
+                return true
+            }
+            // With nothing locked it is an ordinary word.
+            guard lock != nil else { return false }
+            lastLockCommand = (secondary, Date())
+            // Words spoken before "unlock" belong to the locked box.
+            if !primaryBuf.isEmpty || !secondaryBuf.isEmpty { commitUtterance() }
+            unlock()
         case .newline(let n):
             // Text still waiting to be typed was spoken before this command,
             // so the break joins it there. Typing the text early instead
@@ -380,6 +394,140 @@ final class ListeningController {
     }
     private var talkedOverPrimary: TalkedOver?
     private var talkedOverSecondary: TalkedOver?
+    // MARK: Lock in / unlock
+
+    private(set) var lock: LockTarget? { didSet { DictationTarget.lockedBundleID = lock?.bundleID } }
+    private var lockWork: Task<Void, Never>?
+    private var lockJobs = 0
+    private var findingBox = false
+    /// Both engines report a command in dual-language mode; the second copy
+    /// must not act again, nor be typed.
+    private var lastLockCommand: (secondary: Bool, at: Date)?
+
+    /// While a visit to the locked box is under way the frontmost app is not
+    /// where the user is, so nothing else may type or switch apps.
+    private var mustWaitForLock: Bool { findingBox || (lock == nil && lockJobs > 0) }
+
+    private func afterLockWork(_ action: @escaping @MainActor () -> Void) {
+        guard lockJobs > 0 || findingBox else { action(); return }
+        let earlier = lockWork
+        Task { @MainActor in
+            await earlier?.value
+            while findingBox { try? await Task.sleep(nanoseconds: 50_000_000) }
+            action()
+        }
+    }
+
+    /// "Scratch that" counts characters back from the cursor, so what was
+    /// typed must be forgotten whenever the cursor's place changes.
+    private func forgetTyped() {
+        typedChunks = []
+        typedThisUtterance = ""
+    }
+
+    private func lockIn() {
+        guard !findingBox else { return }
+        // Words spoken before moving the lock belong to the old box.
+        if lock != nil, !primaryBuf.isEmpty || !secondaryBuf.isEmpty { commitUtterance() }
+        findingBox = true
+        let earlier = lockWork
+        Task { @MainActor in
+            await earlier?.value
+            defer { findingBox = false }
+            guard let t = await LockFocus.capture() else {
+                DLog.log("lock in: no text box has the cursor")
+                NSSound(named: "Basso")?.play()
+                return
+            }
+            forgetTyped()
+            lock = t
+            DLog.log("lock in: \(t.bundleID) \(t.role) tab=\(t.tab != nil) page=\(t.url != nil)")
+            NSSound(named: "Glass")?.play()
+            onStateChange?()
+        }
+    }
+
+    private func unlock() {
+        guard lock != nil else { return }
+        lock = nil
+        forgetTyped()
+        DLog.log("unlocked")
+        NSSound(named: "Bottle")?.play()
+        onStateChange?()
+    }
+
+    /// Runs typing at the locked box, one piece at a time and in order.
+    private func atLock(_ t: LockTarget, keystrokes: Int = 0,
+                        _ work: @escaping @MainActor (_ stillThere: @MainActor () -> Bool) async -> Bool) {
+        let earlier = lockWork
+        lockJobs += 1
+        lockWork = Task { @MainActor in
+            await earlier?.value
+            defer { lockJobs -= 1 }
+            // The page address may be updated while this waits.
+            let current: @MainActor () -> LockTarget = { [weak self] in
+                if let now = self?.lock, now.id == t.id { return now }
+                return t
+            }
+            guard await LockFocus.visit(current, keystrokes: keystrokes, work: work) else {
+                DLog.log("locked box out of reach or left early: stopped typing")
+                NSSound(named: "Basso")?.play()
+                if lock?.id == t.id {
+                    forgetTyped()
+                    if NSRunningApplication(processIdentifier: t.pid) == nil { unlock() }
+                }
+                return
+            }
+        }
+    }
+
+    /// Text, then Return if asked, checking the box again before each key
+    /// that could do harm elsewhere.
+    private func typeLocked(_ text: String, send: Bool, stillThere: @MainActor () -> Bool) async -> Bool {
+        if !text.isEmpty {
+            if Defaults.insertViaPaste {
+                let previous = Typist.putOnClipboard(text)
+                defer { Typist.restoreClipboard(previous, replacing: text) }
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard stillThere() else { return false }
+                Typist.pressPaste()
+                try? await Task.sleep(nanoseconds: 280_000_000)
+            } else {
+                Typist.type(text)
+                try? await Task.sleep(nanoseconds: 80_000_000)
+            }
+        }
+        guard send else { return true }
+        guard stillThere() else { return false }
+        DLog.log("commit: pressing Return in the locked box")
+        Typist.pressReturn()
+        return true
+    }
+
+    /// Sending the first message gives a new chat its own address. Follow
+    /// that change, but not the user opening another chat in the same box:
+    /// any click or key press of theirs in that app ends the search, and the
+    /// lock then refuses to type rather than guess.
+    private func followNewChat(_ t: LockTarget) {
+        guard let old = t.url, let u = URL(string: old), u.pathComponents.count <= 2 else { return }
+        let sent = Date()
+        Task { @MainActor in
+            while Date().timeIntervalSince(sent) < 8 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                guard let now = lock, now.id == t.id, now.url == old else { return }
+                let handsOn = [CGEventType.leftMouseDown, .rightMouseDown, .keyDown].contains {
+                    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) < Date().timeIntervalSince(sent)
+                }
+                if handsOn, LockFocus.isFront(t.pid) { return }
+                guard let el = LockFocus.currentElement(now), let fresh = LockFocus.pageURL(of: el), fresh != old else { continue }
+                lock?.element = el
+                lock?.url = fresh
+                DLog.log("lock in: following the new chat's address")
+                return
+            }
+        }
+    }
+
     private var controlGate = TextProcessing.ControlGate()
 
     /// Speed, voice, pause, repeat, skip. False when there is no reading for
@@ -432,8 +580,10 @@ final class ListeningController {
 
     /// Streams the answer aloud while it renders: each poll speaks any new
     /// complete sentences instead of waiting for the answer to finish.
-    private func startAnswerWatcher(prompt: String) {
-        guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+    /// `lockedPid`: the app of the locked box. The user may be looking at
+    /// another of its pages, so then only text after the prompt is read.
+    private func startAnswerWatcher(prompt: String, pid lockedPid: pid_t? = nil) {
+        guard let pid = lockedPid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
         // One watcher only. Stacked watchers from successive sends each
         // polled for minutes and starved the thread pool the speech engine
         // delivers results on — dictation went deaf until they drained.
@@ -538,7 +688,7 @@ final class ListeningController {
                         }
                         spoken = a
                     }
-                } else if settled, !tailSpoken, spoken.isEmpty {
+                } else if settled, !tailSpoken, spoken.isEmpty, lockedPid == nil {
                     // Prompt nowhere in the page: read the visible tail once.
                     tailSpoken = true
                     let tail = String(Self.trimPageJunk(full).suffix(4000))
@@ -568,7 +718,7 @@ final class ListeningController {
     }
 
     private func frontmostIsWakeTarget() -> Bool {
-        (NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.lowercased() ?? "")
+        (DictationTarget.bundleID?.lowercased() ?? "")
             .hasPrefix(Defaults.wakeTargetPrefix.lowercased())
     }
 
@@ -589,8 +739,10 @@ final class ListeningController {
     private func handleWake(remainder: String) {
         DLog.log("wake word: activating target app (remainder \(remainder.count) chars)")
         if muted { setMuted(false) }
+        // Calling Claude by name is a request to go there instead.
+        if lock != nil, !frontmostIsWakeTarget() { unlock() }
         NSSound(named: "Pop")?.play()
-        activateWakeTargetApp()
+        afterLockWork { [weak self] in self?.activateWakeTargetApp() }
         // Drop anything both engines buffered for this utterance — the
         // trailing secondary final still carries the raw "hey claude …" text
         // and must not win the confidence pick at commit.
@@ -750,7 +902,7 @@ final class ListeningController {
             if !muted, !SpeechOut.shared.recentlySpeaking,
                wakeRemainder(of: text) != nil,
                Date().timeIntervalSince(lastWakeActivation) > 3,
-               !frontmostIsWakeTarget() {
+               !frontmostIsWakeTarget(), lockJobs == 0 {
                 DLog.log("wake word (volatile): pre-activating target app")
                 NSSound(named: "Pop")?.play()
                 activateWakeTargetApp()
@@ -842,7 +994,7 @@ final class ListeningController {
         Task.detached {
             guard var text = await FrontTextReader.windowText(pid: pid) else {
                 DLog.log("read aloud: no text found in front window")
-                await MainActor.run { NSSound(named: "Basso")?.play() }
+                await MainActor.run { _ = NSSound(named: "Basso")?.play() }
                 return
             }
             // Anchor on the user's last dictated prompt so we read the
@@ -868,13 +1020,28 @@ final class ListeningController {
     private func doNewline(_ n: Int) {
         if !isCallAppFrontmost(), (Defaults.anyApp || isAllowedFrontmost()), Typist.axTrusted() {
             DLog.log("voice command: newline x\(n)")
-            for _ in 0..<n { Typist.pressKey(36, flags: .maskShift) } // Shift+Return: newline, not send
+            let breaks: @MainActor () -> Void = {
+                for _ in 0..<n { Typist.pressKey(36, flags: .maskShift) } // Shift+Return: newline, not send
+            }
+            if let lock {
+                atLock(lock) { _ in breaks(); return true }
+            } else {
+                afterLockWork(breaks)
+            }
         }
     }
 
     /// Delete the last typed phrase — only in the app it was typed into.
     private func doScratchTyped() {
-        if !typedChunks.isEmpty,
+        if let lock, !typedChunks.isEmpty, Typist.axTrusted(), typedTargetBundle == lock.bundleID,
+           let last = typedChunks.popLast() {
+            DLog.log("voice command: scratch at the locked box (\(last.count) chars)")
+            typedThisUtterance = typedChunks.joined()
+            atLock(lock, keystrokes: last.count) { _ in
+                for _ in 0..<last.count { Typist.pressKey(51, flags: []) }
+                return true
+            }
+        } else if lock == nil, !typedChunks.isEmpty,
            Typist.axTrusted(),
            NSWorkspace.shared.frontmostApplication?.bundleIdentifier == typedTargetBundle,
            let last = typedChunks.popLast() {
@@ -913,7 +1080,7 @@ final class ListeningController {
             dual: secondaryLocale != nil,
             primary: primaryBuf, secondary: secondaryBuf) {
         case .commit:
-            commitUtterance()
+            if !mustWaitForLock { commitUtterance() }
         case .rotateIdle:
             // Periodic hygiene: fresh analyzers after long silence.
             rotateSessions()
@@ -980,6 +1147,10 @@ final class ListeningController {
     }
 
     private func commitUtterance(force: Bool = false) {
+        if mustWaitForLock {
+            afterLockWork { [weak self] in self?.commitUtterance(force: force) }
+            return
+        }
         var force = force
         pendingSinceCommit = false
         var chosen = chooseUtterance()
@@ -1037,6 +1208,11 @@ final class ListeningController {
                 chosen = ""
             case .faster, .slower, .changeVoice, .pauseReading, .continueReading, .repeatSentence, .skipSentence:
                 if let cmd = TextProcessing.parseCommand(normalizeCommand(chosen)), controlReading(cmd) { chosen = "" }
+            case .lockIn:
+                lockIn()
+                chosen = ""
+            case .unlock:
+                if lock != nil { unlock(); chosen = "" }
             case .micHeadphone:
                 switchMic(builtIn: false)
                 chosen = ""
@@ -1061,14 +1237,20 @@ final class ListeningController {
             && (Defaults.anyApp || isAllowedFrontmost())
             && Typist.axTrusted()
             // Never type into our own windows (Settings, History, alerts).
-            && NSWorkspace.shared.frontmostApplication?.bundleIdentifier != Bundle.main.bundleIdentifier
+            && DictationTarget.bundleID != Bundle.main.bundleIdentifier
+        let sends = canType && (force || (Defaults.effectiveAutoReturn && isAllowedFrontmost() && !chosen.isEmpty))
         if !chosen.isEmpty {
             lastUtterance = chosen
             recentUtterances.append(chosen)
             if recentUtterances.count > 10 { recentUtterances.removeFirst() }
             Journal.append(chosen)
             HistoryStore.append(chosen)
-            if canType {
+            if canType, let lock {
+                typedThisUtterance = chosen
+                typedChunks = [chosen]
+                typedTargetBundle = lock.bundleID
+                DLog.log("commit: \(chosen.count) chars for the locked box")
+            } else if canType {
                 if Defaults.insertViaPaste { Typist.pasteViaClipboard(chosen); pastedThisCommit = true } else { Typist.type(chosen) }
                 typedThisUtterance = chosen
                 typedChunks = [chosen]
@@ -1088,7 +1270,22 @@ final class ListeningController {
         // Auto-Return only in allowlisted apps, as documented — Return can
         // execute, submit, or send in arbitrary apps. "send it" (force)
         // works anywhere; anyApp mode only widens where TEXT goes.
-        if canType, force || (Defaults.effectiveAutoReturn && isAllowedFrontmost() && !chosen.isEmpty) {
+        if canType, let lock, sends || !chosen.isEmpty {
+            let watch = sends && (pendingReadAfterSend || Defaults.talkMode) && !typedThisUtterance.isEmpty
+            let prompt = typedThisUtterance, text = chosen
+            if sends {
+                typedChunks = []
+                typedThisUtterance = ""
+            }
+            atLock(lock, keystrokes: text.count) { [weak self] stillThere in
+                guard let self, await self.typeLocked(text, send: sends, stillThere: stillThere) else { return false }
+                guard sends else { return true }
+                self.followNewChat(lock)
+                if watch { self.startAnswerWatcher(prompt: prompt, pid: lock.pid) }
+                else { SpeechOut.shared.prepareForNewAnswer() }
+                return true
+            }
+        } else if sends {
             let watch = (pendingReadAfterSend || Defaults.talkMode) && !typedThisUtterance.isEmpty
             let prompt = typedThisUtterance
             // Once sent, there is nothing left for "scratch that" to delete;
@@ -1261,4 +1458,3 @@ func transcribeFile(path: String) async throws -> String {
     }
     return try await collector.value
 }
-

@@ -95,7 +95,7 @@ final class AnalyzerSession {
         guard !finished else { return }
         finished = true
         inputBuilder.finish()
-        try? await analyzer.cancelAndFinishNow()
+        await analyzer.cancelAndFinishNow()
         resultsTask?.cancel()
     }
 }
@@ -387,7 +387,7 @@ enum FrontTextReader {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 800_000_000) }
             guard let winRef = attr(axApp, kAXFocusedWindowAttribute as String),
                   CFGetTypeID(winRef) == AXUIElementGetTypeID() else { continue }
-            let win = winRef as! AXUIElement
+            let win = winRef as! AXUIElement // swiftlint:disable:this force_cast
 
             // Prefer the web content areas so we skip browser toolbars.
             // ALL of them: Electron apps (Claude desktop) expose an empty
@@ -498,7 +498,7 @@ enum FrontTextReader {
                 out += "    webArea \(i): title='\(t)' url=\(url) elements=\(v) texts=\(n) chars=\(chars)\n"
             }
         }
-        let win = winRef as! AXUIElement
+        let win = winRef as! AXUIElement // swiftlint:disable:this force_cast
         var roles: [String: Int] = [:]
         var samples: [String] = []
         var visited = 0
@@ -543,7 +543,11 @@ enum FrontTextReader {
                 CGRequestScreenCaptureAccess()
                 let a = NSAlert()
                 a.messageText = "Reading this app aloud needs Screen Recording"
-                a.informativeText = "This app doesn't expose its text to accessibility, so OpenWhisper reads it from the screen instead. Allow OpenWhisper under System Settings → Privacy & Security → Screen Recording, then relaunch the app."
+                a.informativeText = """
+                This app doesn't expose its text to accessibility, \
+                so OpenWhisper reads it from the screen instead. \
+                Allow OpenWhisper under System Settings → Privacy & Security → Screen Recording, then relaunch the app.
+                """
                 a.addButton(withTitle: "Open Settings")
                 a.addButton(withTitle: "Not Now")
                 NSApp.activate(ignoringOtherApps: true)
@@ -692,4 +696,3 @@ final class CaptionOverlay {
         panel.orderOut(nil)
     }
 }
-
